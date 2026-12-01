@@ -8,6 +8,7 @@
 #include <WiFiClientSecure.h>
 #include <esp_camera.h>
 #include <esp_heap_caps.h>
+#include <img_converters.h>
 #include <fcntl.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
@@ -601,7 +602,7 @@ static int jsonInt(const String &body, const char *key) {
 
 static bool fetchCameraConfig(char *token, size_t tokenLen, int *quality, int *sleepSeconds) {
   calibrationRequested = false;
-  String url = apiBase() + "/api/v1/ingest/config?device_code=" + DEVICE_CODE + "&device_time=" + String(unixNow()) + "&operating_mode=" + modeToken(activeMode);
+  String url = apiBase() + "/api/v1/ingest/config?device_code=" + DEVICE_CODE + "&device_time=" + String(unixNow()) + "&operating_mode=" + modeToken(activeMode) + "&firmware_version=" + String(FW_VERSION);
   WiFiClient plain;
   WiFiClientSecure secure;
   HTTPClient http;
@@ -786,6 +787,8 @@ static bool uploadJpeg(const uint8_t *data, size_t length, const char *detection
                 String(unixNow()) + "\r\n--" + boundary + "\r\n"
                 "Content-Disposition: form-data; name=\"operating_mode\"\r\n\r\n" +
                 modeToken(activeMode) + "\r\n--" + boundary + "\r\n"
+                "Content-Disposition: form-data; name=\"firmware_version\"\r\n\r\n" +
+                String(FW_VERSION) + "\r\n--" + boundary + "\r\n"
                 "Content-Disposition: form-data; name=\"frame_size\"\r\n\r\n" +
                 String(activeToken) + "\r\n--" + boundary + "\r\n"
                 "Content-Disposition: form-data; name=\"jpeg_quality\"\r\n\r\n" +
@@ -926,7 +929,7 @@ static void releaseSdBus() {
   digitalWrite(LORA_NSS, HIGH);
 }
 
-static String nextCapturePath() {
+static String nextCaptureFolder() {
   Preferences prefs;
   prefs.begin("smarttrap", false);
   uint32_t seq = prefs.getUInt("sdseq", 0) + 1;
@@ -938,33 +941,19 @@ static String nextCapturePath() {
   if (now > 1700000000) {
     struct tm clock;
     gmtime_r(&now, &clock);
-    snprintf(path, sizeof(path), "/captures/%04d%02d%02d_%02d%02d%02d_%lu.jpg", clock.tm_year + 1900, clock.tm_mon + 1, clock.tm_mday, clock.tm_hour, clock.tm_min, clock.tm_sec, (unsigned long)seq);
+    snprintf(path, sizeof(path), "/captures/%04d%02d%02d_%02d%02d%02d_%lu", clock.tm_year + 1900, clock.tm_mon + 1, clock.tm_mday, clock.tm_hour, clock.tm_min, clock.tm_sec, (unsigned long)seq);
   } else {
-    snprintf(path, sizeof(path), "/captures/capture_%06lu.jpg", (unsigned long)seq);
+    snprintf(path, sizeof(path), "/captures/capture_%06lu", (unsigned long)seq);
   }
   return String(path);
 }
 
-static bool saveJpeg(const uint8_t *data, size_t length, String *savedPath, const char *sidecar) {
-  releaseSdBus();
-  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0) || !SD_MMC.begin("/sdcard", true, false, SD_FREQ_KHZ)) {
-    Serial.println("SD: cartão indisponível");
-    return false;
-  }
-  if (!SD_MMC.exists("/captures") && !SD_MMC.mkdir("/captures")) {
-    Serial.println("SD: pasta /captures não criada");
-    SD_MMC.end();
-    return false;
-  }
-
-  String path = nextCapturePath();
-  File file = SD_MMC.open(path.c_str(), FILE_WRITE);
+static bool writeBytes(const char *path, const uint8_t *data, size_t length) {
+  File file = SD_MMC.open(path, FILE_WRITE);
   if (!file) {
-    Serial.printf("SD: não abriu %s\n", path.c_str());
-    SD_MMC.end();
+    Serial.printf("SD: não abriu %s\n", path);
     return false;
   }
-
   static uint8_t chunk[1024];
   size_t written = 0;
   while (written < length) {
@@ -980,14 +969,71 @@ static bool saveJpeg(const uint8_t *data, size_t length, String *savedPath, cons
   }
   file.close();
   if (written != length) {
-    SD_MMC.remove(path.c_str());
-    SD_MMC.end();
+    SD_MMC.remove(path);
     Serial.printf("SD: gravação incompleta (%u/%u)\n", (unsigned)written, (unsigned)length);
     return false;
   }
+  return true;
+}
+
+static int saveSquares(const String &folder, const uint8_t *jpeg, size_t length, const GridCell *cells, int count) {
+  const int side = 160;
+  uint8_t *rgb = (uint8_t *)heap_caps_malloc((size_t)side * side * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (rgb == nullptr) {
+    rgb = (uint8_t *)malloc((size_t)side * side * 3);
+  }
+  if (rgb == nullptr) {
+    Serial.println("SD: sem memória para o quadrado");
+    return 0;
+  }
+  int stored = 0;
+  for (int index = 0; index < count; index++) {
+    if (!renderCell(jpeg, length, &cells[index], side, rgb)) {
+      Serial.printf("SD: quadrado %d,%d não renderizou\n", cells[index].row, cells[index].col);
+      continue;
+    }
+    uint8_t *encoded = nullptr;
+    size_t encodedLength = 0;
+    if (!fmt2jpg(rgb, (size_t)side * side * 3, side, side, PIXFORMAT_RGB888, 80, &encoded, &encodedLength) || encoded == nullptr) {
+      Serial.printf("SD: quadrado %d,%d sem JPEG\n", cells[index].row, cells[index].col);
+      continue;
+    }
+    char path[80];
+    snprintf(path, sizeof(path), "%s/r%02d_c%02d.jpg", folder.c_str(), cells[index].row, cells[index].col);
+    if (writeBytes(path, encoded, encodedLength)) {
+      stored += 1;
+    }
+    free(encoded);
+  }
+  free(rgb);
+  return stored;
+}
+
+static bool saveJpeg(const uint8_t *data, size_t length, String *savedPath, const char *sidecar, const GridCell *cells, int cellCount) {
+  releaseSdBus();
+  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0) || !SD_MMC.begin("/sdcard", true, false, SD_FREQ_KHZ)) {
+    Serial.println("SD: cartão indisponível");
+    return false;
+  }
+  if (!SD_MMC.exists("/captures") && !SD_MMC.mkdir("/captures")) {
+    Serial.println("SD: pasta /captures não criada");
+    SD_MMC.end();
+    return false;
+  }
+
+  String folder = nextCaptureFolder();
+  if (!SD_MMC.mkdir(folder.c_str())) {
+    Serial.printf("SD: pasta %s não criada\n", folder.c_str());
+    SD_MMC.end();
+    return false;
+  }
+  String path = folder + "/foto.jpg";
+  if (!writeBytes(path.c_str(), data, length)) {
+    SD_MMC.end();
+    return false;
+  }
   if (sidecar != nullptr) {
-    String sidePath = path;
-    sidePath.replace(".jpg", ".json");
+    String sidePath = folder + "/foto.json";
     File side = SD_MMC.open(sidePath.c_str(), FILE_WRITE);
     if (!side || side.print(sidecar) != (size_t)strlen(sidecar)) {
       Serial.println("SD: sidecar não gravado");
@@ -996,26 +1042,57 @@ static bool saveJpeg(const uint8_t *data, size_t length, String *savedPath, cons
       side.close();
     }
   }
+  GridCell foundCells[kMaxGridCells];
+  const GridCell *squares = cells;
+  int squareCount = cellCount;
+  if (squares == nullptr) {
+    squareCount = findTrapCells(data, length, foundCells, kMaxGridCells);
+    squares = foundCells;
+  }
+  int stored = saveSquares(folder, data, length, squares, squareCount);
   SD_MMC.end();
   if (savedPath != nullptr) {
     *savedPath = path;
   }
-  Serial.printf("SD: %s (%u bytes)\n", path.c_str(), (unsigned)written);
+  Serial.printf("SD: %s (%u bytes, %d quadrados)\n", path.c_str(), (unsigned)length, stored);
   return true;
+}
+
+static void releaseCamera() {
+  if (!cameraReady) {
+    return;
+  }
+  esp_camera_deinit();
+  cameraReady = false;
 }
 
 static bool captureAndUpload(bool upload) {
   camera_fb_t *frame = esp_camera_fb_get();
-  if (frame == nullptr || frame->format != PIXFORMAT_JPEG) {
+  if (frame == nullptr || frame->format != PIXFORMAT_JPEG || frame->len == 0) {
     Serial.println("Captura falhou");
     if (frame != nullptr) {
       esp_camera_fb_return(frame);
     }
     return false;
   }
-  saveJpeg(frame->buf, frame->len, nullptr, nullptr);
-  bool sent = !upload || uploadJpeg(frame->buf, frame->len, nullptr);
+  uint8_t *jpeg = (uint8_t *)ps_malloc(frame->len);
+  if (jpeg == nullptr) {
+    jpeg = (uint8_t *)malloc(frame->len);
+  }
+  size_t length = 0;
+  if (jpeg != nullptr) {
+    memcpy(jpeg, frame->buf, frame->len);
+    length = frame->len;
+  }
   esp_camera_fb_return(frame);
+  releaseCamera();
+  if (jpeg == nullptr) {
+    Serial.println("Captura: sem memória para copiar a foto");
+    return false;
+  }
+  saveJpeg(jpeg, length, nullptr, nullptr, nullptr, 0);
+  bool sent = !upload || uploadJpeg(jpeg, length, nullptr);
+  free(jpeg);
   return sent;
 }
 
@@ -1079,6 +1156,8 @@ static bool otaCommandReceived() {
   return false;
 }
 
+#if FW_MODE_INFER
+
 static String detectionsJson(const Inference &result) {
   String json = "{\"boxes\":[";
   for (int index = 0; index < result.boxCount; index++) {
@@ -1104,6 +1183,8 @@ static String detectionsJson(const Inference &result) {
   return json;
 }
 
+#endif
+
 static String swapExtension(const String &path, const char *extension) {
   int dot = path.lastIndexOf('.');
   if (dot < 0) {
@@ -1127,6 +1208,8 @@ static void markUploaded(const String &jpgPath) {
   }
   SD_MMC.end();
 }
+
+#if FW_MODE_INFER
 
 static uint8_t *pendingModelBytes = nullptr;
 static size_t pendingModelLength = 0;
@@ -1329,6 +1412,8 @@ static bool syncModel() {
   return true;
 }
 
+#endif
+
 static void uploadPending(int limit) {
   if (!mountSd()) {
     return;
@@ -1345,18 +1430,14 @@ static void uploadPending(int limit) {
     bool directory = entry.isDirectory();
     String name = entry.name();
     entry.close();
-    if (directory) {
-      entry = folder.openNextFile();
-      continue;
-    }
     if (!name.startsWith("/")) {
       name = "/captures/" + name;
     }
+    if (directory) {
+      name += "/foto.jpg";
+    }
     if (name.endsWith(".jpg") && !SD_MMC.exists(swapExtension(name, ".up").c_str())) {
-      String side = swapExtension(name, ".json");
-      if (SD_MMC.exists(side.c_str())) {
-        pending[found++] = name;
-      }
+      pending[found++] = name;
     }
     entry = folder.openNextFile();
   }
@@ -1368,9 +1449,13 @@ static void uploadPending(int limit) {
       return;
     }
     File image = SD_MMC.open(pending[index].c_str(), FILE_READ);
-    File side = SD_MMC.open(swapExtension(pending[index], ".json").c_str(), FILE_READ);
+    String sidePath = swapExtension(pending[index], ".json");
+    File side;
+    if (SD_MMC.exists(sidePath.c_str())) {
+      side = SD_MMC.open(sidePath.c_str(), FILE_READ);
+    }
     size_t length = image ? image.size() : 0;
-    String detections = side ? side.readString() : String("{\"boxes\":[]}");
+    String detections = side ? side.readString() : String();
     uint8_t *data = nullptr;
     if (image && length > 0 && length <= 1500000) {
       data = (uint8_t *)ps_malloc(length);
@@ -1389,12 +1474,15 @@ static void uploadPending(int limit) {
       side.close();
     }
     SD_MMC.end();
-    if (data != nullptr && uploadJpeg(data, length, detections.c_str())) {
+    const char *payload = detections.length() > 0 ? detections.c_str() : nullptr;
+    if (data != nullptr && uploadJpeg(data, length, payload)) {
       markUploaded(pending[index]);
     }
     free(data);
   }
 }
+
+#if FW_MODE_INFER
 
 static void inferAndMaybeUpdate() {
   if (connectWifi()) {
@@ -1436,9 +1524,24 @@ static void inferAndMaybeUpdate() {
   }
 
   if (jpeg != nullptr) {
-    result = classifyFrame(jpeg, length);
+    releaseCamera();
+    releaseHeldModel();
+    GridCell cells[kMaxGridCells];
+    int found = findTrapCells(jpeg, length, cells, kMaxGridCells);
+    saveJpeg(jpeg, length, &savedPath, nullptr, cells, found);
+    result = classifyKnown(jpeg, length, cells, found);
     detections = detectionsJson(result);
-    saveJpeg(jpeg, length, &savedPath, detections.c_str());
+    if (savedPath.length() > 0 && mountSd()) {
+      String sidePath = swapExtension(savedPath, ".json");
+      File side = SD_MMC.open(sidePath.c_str(), FILE_WRITE);
+      if (!side || side.print(detections) != detections.length()) {
+        Serial.println("SD: sidecar não gravado");
+      }
+      if (side) {
+        side.close();
+      }
+      SD_MMC.end();
+    }
   }
 
   bool heardOta = false;
@@ -1481,6 +1584,8 @@ static void inferAndMaybeUpdate() {
   free(jpeg);
 }
 
+#endif
+
 void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
@@ -1490,14 +1595,8 @@ void setup() {
 
   bool maintenance = maintenanceHeld();
   uint8_t mode = currentMode();
-#if !FW_MODE_INFER
-  if (mode == MODE_INFER) {
-    Serial.println("Inferência pedida, firmware sem modelo; segue em coleta");
-    mode = MODE_COLLECT;
-  }
-#endif
   activeMode = mode;
-  Serial.printf("Modo %s%s\n", modeToken(mode), maintenance ? " + manutenção" : "");
+  Serial.printf("Envio de foto, modo %s%s\n", modeToken(mode), maintenance ? " + manutenção" : "");
 
   loadStoredFrameSize();
   loadStoredSleep();
@@ -1514,25 +1613,28 @@ void setup() {
     }
   }
 
-  if (maintenance || mode == MODE_COLLECT) {
-    bool online = connectWifi();
-    bool calibrating = false;
-    if (online) {
-      syncCameraConfig(mode == MODE_COLLECT);
-      calibrating = calibrationRequested;
-    }
-    if (calibrating) {
-      runCalibration();
-    } else if (mode == MODE_COLLECT) {
-      captureAndUpload(online);
-    }
-    if (online && !calibrating) {
-      applyOta();
-    }
-  }
-
+#if FW_MODE_INFER
   if (mode == MODE_INFER && !maintenance) {
     inferAndMaybeUpdate();
+    sleepUntilNext();
+    return;
+  }
+#endif
+
+  bool online = connectWifi();
+  bool calibrating = false;
+  if (online) {
+    syncCameraConfig(true);
+    calibrating = calibrationRequested;
+  }
+  if (calibrating) {
+    runCalibration();
+  } else {
+    captureAndUpload(online);
+  }
+  if (online && !calibrating) {
+    uploadPending(3);
+    applyOta();
   }
 
   sleepUntilNext();

@@ -227,6 +227,15 @@ bool preloadModelFromCard() {
   return result == kModelReadOk;
 }
 
+void releaseHeldModel() {
+  if (interpreter != nullptr || modelBytes == nullptr) {
+    return;
+  }
+  free(modelBytes);
+  modelBytes = nullptr;
+  Serial.println("Modelo: memória liberada para a grade");
+}
+
 bool holdModel(uint8_t *bytes, size_t length, const char *metaJson) {
   if (bytes == nullptr || length < 32) {
     free(bytes);
@@ -403,6 +412,38 @@ static void remember(Inference *result, const Detection &found) {
   }
 }
 
+static const int kGridCap = 40;
+
+static int tensorDim(const TfLiteTensor *tensor, int index) {
+  if (tensor->dims == nullptr || index < 0 || index >= tensor->dims->size) {
+    return 1;
+  }
+  int value = tensor->dims->data[index];
+  return value > 0 ? value : 1;
+}
+
+static bool channelCountMatches(int channels) {
+  return classCount > 0 && (channels == classCount || channels == classCount + 1);
+}
+
+static float outputAt(const TfLiteTensor *output, bool nchw, int row, int col, int channel, int gridH, int gridW, int channels) {
+  int index = nchw ? (channel * gridH + row) * gridW + col : (row * gridW + col) * channels + channel;
+  return outputScore(output, index);
+}
+
+static void rememberSpecies(Inference *result, int ox, int oy, int col, int row, int cols, int rows, int cellW, int cellH, int speciesIndex, float confidence) {
+  Detection found = {};
+  if (speciesIndex >= 0 && speciesIndex < classCount) {
+    strncpy(found.species, classNames[speciesIndex], sizeof(found.species) - 1);
+  }
+  found.x = ox + col * cellW;
+  found.y = oy + row * cellH;
+  found.width = cols * cellW > 0 ? cols * cellW : 1;
+  found.height = rows * cellH > 0 ? rows * cellH : 1;
+  found.confidence = confidence;
+  remember(result, found);
+}
+
 static void considerWindow(Inference *result, const uint8_t *rgb, int ox, int oy) {
   TfLiteTensor *input = interpreter->input(0);
   TfLiteTensor *output = interpreter->output(0);
@@ -410,52 +451,133 @@ static void considerWindow(Inference *result, const uint8_t *rgb, int ox, int oy
   if (interpreter->Invoke() != kTfLiteOk) {
     return;
   }
-  const bool nchw = output->dims->size == 4 && classCount > 0 && output->dims->data[1] == classCount && output->dims->data[3] != classCount;
   int gridH = 1;
   int gridW = 1;
-  int classes = 1;
-  if (output->dims->size == 4 && nchw) {
-    classes = output->dims->data[1];
-    gridH = output->dims->data[2];
-    gridW = output->dims->data[3];
-  } else if (output->dims->size == 4) {
-    gridH = output->dims->data[1];
-    gridW = output->dims->data[2];
-    classes = output->dims->data[3];
-  } else if (output->dims->size == 3) {
-    gridH = output->dims->data[1];
-    gridW = output->dims->data[2];
+  int channels = 1;
+  bool nchw = false;
+  if (output->dims->size >= 3) {
+    int last = tensorDim(output, output->dims->size - 1);
+    int middle = tensorDim(output, output->dims->size - 2);
+    int leading = tensorDim(output, output->dims->size - 3);
+    if (channelCountMatches(last)) {
+      gridH = leading;
+      gridW = middle;
+      channels = last;
+    } else if (channelCountMatches(leading)) {
+      nchw = true;
+      channels = leading;
+      gridH = middle;
+      gridW = last;
+    } else if (output->dims->size == 4) {
+      gridH = tensorDim(output, 1);
+      gridW = tensorDim(output, 2);
+      channels = tensorDim(output, 3);
+    } else {
+      gridH = tensorDim(output, 1);
+      gridW = tensorDim(output, 2);
+    }
   }
-  if (gridH < 1 || gridW < 1) {
+  if (gridH < 1 || gridW < 1 || channels < 1) {
+    return;
+  }
+  int channelOffset = 0;
+  int species = channels;
+  if (classCount > 0 && channels == classCount + 1) {
+    channelOffset = 1;
+    species = classCount;
+  } else if (classCount > 0 && channels > classCount) {
+    species = classCount;
+  }
+  if (species > kMaxClasses) {
+    species = kMaxClasses;
+  }
+  if (species < 1) {
     return;
   }
   const int cellW = kWindow / gridW > 0 ? kWindow / gridW : 1;
   const int cellH = kWindow / gridH > 0 ? kWindow / gridH : 1;
-  for (int row = 0; row < gridH; row++) {
-    for (int col = 0; col < gridW; col++) {
-      int bestClass = -1;
-      float best = scoreThreshold;
-      for (int cls = 0; cls < classes && cls < kMaxClasses; cls++) {
-        int index = nchw ? (cls * gridH + row) * gridW + col : (row * gridW + col) * classes + cls;
-        float score = outputScore(output, index);
-        if (score >= best) {
-          best = score;
-          bestClass = cls;
+  if (gridW > kGridCap || gridH > kGridCap) {
+    for (int row = 0; row < gridH; row++) {
+      for (int col = 0; col < gridW; col++) {
+        for (int speciesIndex = 0; speciesIndex < species; speciesIndex++) {
+          float score = outputAt(output, nchw, row, col, channelOffset + speciesIndex, gridH, gridW, channels);
+          if (score < scoreThreshold) {
+            continue;
+          }
+          rememberSpecies(result, ox, oy, col, row, 1, 1, cellW, cellH, speciesIndex, score);
         }
       }
-      if (bestClass < 0) {
-        continue;
+    }
+    return;
+  }
+
+  static uint8_t seen[kGridCap * kGridCap];
+  static uint16_t pending[kGridCap * kGridCap];
+  for (int speciesIndex = 0; speciesIndex < species; speciesIndex++) {
+    int channel = channelOffset + speciesIndex;
+    memset(seen, 0, (size_t)gridH * gridW);
+    for (int row = 0; row < gridH; row++) {
+      for (int col = 0; col < gridW; col++) {
+        int origin = row * gridW + col;
+        if (seen[origin]) {
+          continue;
+        }
+        float score = outputAt(output, nchw, row, col, channel, gridH, gridW, channels);
+        if (score < scoreThreshold) {
+          continue;
+        }
+        int top = 0;
+        pending[top++] = (uint16_t)((row << 8) | col);
+        seen[origin] = 1;
+        int col0 = col;
+        int col1 = col;
+        int row0 = row;
+        int row1 = row;
+        float best = score;
+        while (top > 0) {
+          uint16_t packed = pending[--top];
+          int crow = packed >> 8;
+          int ccol = packed & 0xff;
+          for (int dr = -1; dr <= 1; dr++) {
+            for (int dc = -1; dc <= 1; dc++) {
+              if (dr == 0 && dc == 0) {
+                continue;
+              }
+              int nrow = crow + dr;
+              int ncol = ccol + dc;
+              if (nrow < 0 || ncol < 0 || nrow >= gridH || ncol >= gridW) {
+                continue;
+              }
+              int flat = nrow * gridW + ncol;
+              if (seen[flat]) {
+                continue;
+              }
+              float neighbor = outputAt(output, nchw, nrow, ncol, channel, gridH, gridW, channels);
+              if (neighbor < scoreThreshold) {
+                continue;
+              }
+              seen[flat] = 1;
+              pending[top++] = (uint16_t)((nrow << 8) | ncol);
+              if (ncol < col0) {
+                col0 = ncol;
+              }
+              if (ncol > col1) {
+                col1 = ncol;
+              }
+              if (nrow < row0) {
+                row0 = nrow;
+              }
+              if (nrow > row1) {
+                row1 = nrow;
+              }
+              if (neighbor > best) {
+                best = neighbor;
+              }
+            }
+          }
+        }
+        rememberSpecies(result, ox, oy, col0, row0, col1 - col0 + 1, row1 - row0 + 1, cellW, cellH, speciesIndex, best);
       }
-      Detection found = {};
-      if (bestClass < classCount) {
-        strncpy(found.species, classNames[bestClass], sizeof(found.species) - 1);
-      }
-      found.x = ox + col * cellW;
-      found.y = oy + row * cellH;
-      found.width = cellW;
-      found.height = cellH;
-      found.confidence = best;
-      remember(result, found);
     }
   }
 }
@@ -705,11 +827,9 @@ static void classifyCells(Inference *result, const uint8_t *jpeg, size_t length,
   free(window);
 }
 
-Inference classifyFrame(const uint8_t *jpeg, size_t length) {
+Inference classifyKnown(const uint8_t *jpeg, size_t length, const GridCell *cells, int count) {
   Inference result = {};
   result.confidence = -1.0f;
-  GridCell cells[kMaxGridCells];
-  int found = findTrapCells(jpeg, length, cells, kMaxGridCells);
   if (!loadModel()) {
     return result;
   }
@@ -719,9 +839,9 @@ Inference classifyFrame(const uint8_t *jpeg, size_t length) {
     Serial.println("Inferência: JPEG sem tamanho");
     return result;
   }
-  if (found > 0) {
-    Serial.printf("Inferência: %d quadrados da grade\n", found);
-    classifyCells(&result, jpeg, length, cells, found);
+  if (count > 0 && cells != nullptr) {
+    Serial.printf("Inferência: %d quadrados da grade\n", count);
+    classifyCells(&result, jpeg, length, cells, count);
   } else {
     Serial.println("Inferência: grade ausente, varredura da foto");
     scanPhoto(&result, jpeg, length, width, height);
@@ -732,7 +852,25 @@ Inference classifyFrame(const uint8_t *jpeg, size_t length) {
   return result;
 }
 
+Inference classifyFrame(const uint8_t *jpeg, size_t length) {
+  GridCell cells[kMaxGridCells];
+  int found = findTrapCells(jpeg, length, cells, kMaxGridCells);
+  return classifyKnown(jpeg, length, cells, found);
+}
+
 #else
+
+// Trabalho futuro: a classificação na placa. Neste build a placa só envia a foto.
+
+Inference classifyKnown(const uint8_t *jpeg, size_t length, const GridCell *cells, int count) {
+  (void)jpeg;
+  (void)length;
+  (void)cells;
+  (void)count;
+  Inference result = {};
+  result.confidence = -1.0f;
+  return result;
+}
 
 Inference classifyFrame(const uint8_t *jpeg, size_t length) {
   (void)jpeg;
@@ -752,5 +890,7 @@ bool holdModel(uint8_t *bytes, size_t length, const char *metaJson) {
   free(bytes);
   return false;
 }
+
+void releaseHeldModel() {}
 
 #endif

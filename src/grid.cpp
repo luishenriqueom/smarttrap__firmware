@@ -1,9 +1,14 @@
 #include "grid.h"
+#include "config.h"
 
 #include <Arduino.h>
+#include <SD_MMC.h>
 #include <esp_heap_caps.h>
+#include <fcntl.h>
 #include <img_converters.h>
 #include <math.h>
+#include <errno.h>
+#include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -15,12 +20,17 @@
 // limiar de Otsu, abertura horizontal e vertical, Hough, uma reta por linha
 // e os quadrados cujo quatro cantos cabem na foto.
 //
-// A foto inteira em RGB não cabe na PSRAM. Na decodificação, um de cada quatro
-// pixels é descartado (1600×1200 vira 1200×900). Nessa escala a grade ainda
-// fecha, e os cantos são devolvidos na resolução original.
+// A foto inteira em RGB não cabe na PSRAM, e nem duas imagens em cinza de
+// 1600×1200. Essas duas ficam em arquivos crus no cartão; a PSRAM guarda a
+// faixa de linhas do filtro e o acumulador do Hough. Sem cartão, a escala
+// encolhe até caber num único bloco. Os cantos voltam na resolução original.
 
 static const int kMaxSegments = 96;
-static const int kMaxPoints = 60000;
+static const int kTileWidth = 8;
+static const int kPointCap = 8000;
+static const int kHoughTheta = 51;
+static constexpr int kRadiusCap = 128;
+static constexpr int kKernelCap = kRadiusCap * 2 + 1;
 
 struct Segment {
   int x1;
@@ -78,6 +88,26 @@ static void *gridAlloc(size_t bytes) {
   return pointer;
 }
 
+static uint8_t *align4(uint8_t *pointer) {
+  uintptr_t value = (uintptr_t)pointer;
+  value = (value + 3u) & ~3u;
+  return (uint8_t *)value;
+}
+
+static size_t houghBins(int width, int height) {
+  int diag = (int)hypotf((float)width, (float)height) + 1;
+  int rhoCount = diag * 2 + 1;
+  return (size_t)kHoughTheta * (size_t)rhoCount;
+}
+
+static size_t arenaBytesFor(int width, int height) {
+  size_t pixels = (size_t)width * (size_t)height;
+  size_t scratch = (size_t)width + (size_t)kTileWidth * (size_t)height;
+  size_t points = sizeof(Point) * (size_t)kPointCap * 2;
+  size_t accumulator = sizeof(uint16_t) * houghBins(width, height);
+  return pixels * 2 + scratch + points + accumulator + 16;
+}
+
 static int reflect(int index, int limit) {
   if (limit <= 1) {
     return 0;
@@ -97,11 +127,11 @@ static int buildKernel(float sigma, uint16_t *kernel) {
   if (radius < 1) {
     radius = 1;
   }
-  if (radius > 96) {
-    radius = 96;
+  if (radius > kRadiusCap) {
+    radius = kRadiusCap;
   }
   float sum = 0.0f;
-  float weights[193];
+  float weights[kKernelCap];
   for (int offset = -radius; offset <= radius; offset++) {
     float weight = expf(-(float)(offset * offset) / (2.0f * sigma * sigma));
     weights[offset + radius] = weight;
@@ -155,38 +185,46 @@ static void blurHorizontal(const uint8_t *src, uint8_t *dst, int width, int heig
   }
 }
 
-static void blurVertical(const uint8_t *src, uint8_t *dst, int width, int height, const uint16_t *kernel, int radius) {
-  for (int y = 0; y < height; y++) {
-    uint8_t *out = dst + (size_t)y * width;
-    int y0 = y - radius;
-    if (y0 >= 0 && y + radius < height) {
-      for (int x = 0; x < width; x++) {
-        uint32_t sum = 0;
-        for (int sample = y0; sample <= y + radius; sample++) {
-          sum += (uint32_t)src[(size_t)sample * width + x] * kernel[sample - y0];
-        }
-        out[x] = (uint8_t)(sum >> 16);
-      }
-    } else {
-      for (int x = 0; x < width; x++) {
-        uint32_t sum = 0;
-        for (int sample = y0; sample <= y + radius; sample++) {
-          sum += (uint32_t)src[(size_t)reflect(sample, height) * width + x] * kernel[sample - y0];
-        }
-        out[x] = (uint8_t)(sum >> 16);
-      }
+// O passe vertical reescreve `image`. `tile` guarda kTileWidth colunas inteiras
+// para o filtro não ler o que ele mesmo acabou de gravar.
+static void blurVerticalInPlace(uint8_t *image, uint8_t *tile, int tileWidth, int width, int height, const uint16_t *kernel, int radius) {
+  for (int x0 = 0; x0 < width; x0 += tileWidth) {
+    int cols = width - x0;
+    if (cols > tileWidth) {
+      cols = tileWidth;
     }
-    if ((y & 15) == 0) {
-      delay(1);
+    for (int y = 0; y < height; y++) {
+      memcpy(tile + (size_t)y * tileWidth, image + (size_t)y * width + x0, (size_t)cols);
+    }
+    for (int y = 0; y < height; y++) {
+      int y0 = y - radius;
+      int y1 = y + radius;
+      bool inside = y0 >= 0 && y1 < height;
+      for (int col = 0; col < cols; col++) {
+        uint32_t sum = 0;
+        if (inside) {
+          for (int sample = y0; sample <= y1; sample++) {
+            sum += (uint32_t)tile[(size_t)sample * tileWidth + col] * kernel[sample - y0];
+          }
+        } else {
+          for (int sample = y0; sample <= y1; sample++) {
+            sum += (uint32_t)tile[(size_t)reflect(sample, height) * tileWidth + col] * kernel[sample - y0];
+          }
+        }
+        image[(size_t)y * width + x0 + col] = (uint8_t)(sum >> 16);
+      }
+      if ((y & 15) == 0) {
+        delay(1);
+      }
     }
   }
 }
 
-static void blur(const uint8_t *src, uint8_t *dst, uint8_t *scratch, int width, int height, float sigma) {
-  uint16_t kernel[193];
+static void blur(const uint8_t *src, uint8_t *dst, uint8_t *tile, int tileWidth, int width, int height, float sigma) {
+  uint16_t kernel[kKernelCap];
   int radius = buildKernel(sigma, kernel);
-  blurHorizontal(src, scratch, width, height, kernel, radius);
-  blurVertical(scratch, dst, width, height, kernel, radius);
+  blurHorizontal(src, dst, width, height, kernel, radius);
+  blurVerticalInPlace(dst, tile, tileWidth, width, height, kernel, radius);
 }
 
 static void extremeHorizontal(const uint8_t *src, uint8_t *dst, int width, int size, bool maximum) {
@@ -214,46 +252,65 @@ static void extremeHorizontal(const uint8_t *src, uint8_t *dst, int width, int s
   }
 }
 
-static void extremeVerticalRow(const uint8_t *src, uint8_t *dst, int width, int height, int y, int size, bool maximum) {
+static void extremeVerticalInPlace(uint8_t *image, uint8_t *tile, int tileWidth, int width, int height, int size, bool maximum) {
   int left = (size - 1) / 2;
   int right = size / 2;
-  for (int x = 0; x < width; x++) {
-    uint8_t value = maximum ? 0 : 255;
-    for (int sample = y - left; sample <= y + right; sample++) {
-      int index = sample;
-      if (index < 0) {
-        index = 0;
-      } else if (index >= height) {
-        index = height - 1;
-      }
-      uint8_t pixel = src[(size_t)index * width + x];
-      if (maximum) {
-        if (pixel > value) {
-          value = pixel;
+  for (int x0 = 0; x0 < width; x0 += tileWidth) {
+    int cols = width - x0;
+    if (cols > tileWidth) {
+      cols = tileWidth;
+    }
+    for (int y = 0; y < height; y++) {
+      memcpy(tile + (size_t)y * tileWidth, image + (size_t)y * width + x0, (size_t)cols);
+    }
+    for (int y = 0; y < height; y++) {
+      for (int col = 0; col < cols; col++) {
+        uint8_t value = maximum ? 0 : 255;
+        for (int sample = y - left; sample <= y + right; sample++) {
+          int index = sample;
+          if (index < 0) {
+            index = 0;
+          } else if (index >= height) {
+            index = height - 1;
+          }
+          uint8_t pixel = tile[(size_t)index * tileWidth + col];
+          if (maximum) {
+            if (pixel > value) {
+              value = pixel;
+            }
+          } else if (pixel < value) {
+            value = pixel;
+          }
         }
-      } else if (pixel < value) {
-        value = pixel;
+        image[(size_t)y * width + x0 + col] = value;
+      }
+      if ((y & 31) == 0) {
+        delay(1);
       }
     }
-    dst[x] = value;
   }
 }
 
-// `scratch` recebe o passe horizontal. `src` e `dst` podem ser a mesma imagem,
-// desde que o passe horizontal termine antes do vertical.
-static void rectExtreme(const uint8_t *src, uint8_t *dst, uint8_t *scratch, int width, int height, int kernelW, int kernelH, bool maximum) {
-  for (int y = 0; y < height; y++) {
-    extremeHorizontal(src + (size_t)y * width, scratch + (size_t)y * width, width, kernelW, maximum);
-    if ((y & 15) == 0) {
-      delay(1);
+// `row` cobre uma linha quando src e dst são a mesma imagem. `tile` cobre o
+// passe vertical. Os dois são pequenos: a terceira imagem inteira não cabe.
+static void rectExtreme(const uint8_t *src, uint8_t *dst, uint8_t *row, uint8_t *tile, int tileWidth, int width, int height, int kernelW, int kernelH, bool maximum) {
+  if (src != dst) {
+    for (int y = 0; y < height; y++) {
+      extremeHorizontal(src + (size_t)y * width, dst + (size_t)y * width, width, kernelW, maximum);
+      if ((y & 15) == 0) {
+        delay(1);
+      }
+    }
+  } else {
+    for (int y = 0; y < height; y++) {
+      memcpy(row, dst + (size_t)y * width, (size_t)width);
+      extremeHorizontal(row, dst + (size_t)y * width, width, kernelW, maximum);
+      if ((y & 15) == 0) {
+        delay(1);
+      }
     }
   }
-  for (int y = 0; y < height; y++) {
-    extremeVerticalRow(scratch, dst + (size_t)y * width, width, height, y, kernelH, maximum);
-    if ((y & 15) == 0) {
-      delay(1);
-    }
-  }
+  extremeVerticalInPlace(dst, tile, tileWidth, width, height, kernelH, maximum);
 }
 
 static int otsuThreshold(const uint8_t *image, int count) {
@@ -336,21 +393,45 @@ static bool writeGray(void *arg, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     return true;
   }
   GrayWrite *job = (GrayWrite *)arg;
+  bool packed = job->workWidth == job->fullWidth - job->fullWidth / 4 && job->workHeight == job->fullHeight - job->fullHeight / 4;
   for (uint16_t row = 0; row < h; row++) {
     int yy = (int)y + row;
-    if (yy < 0 || yy >= job->fullHeight || (yy % 4) == 3) {
+    if (yy < 0 || yy >= job->fullHeight) {
       continue;
     }
-    int destY = yy - yy / 4;
+    int destY;
+    if (packed) {
+      if ((yy % 4) == 3) {
+        continue;
+      }
+      destY = yy - yy / 4;
+    } else {
+      destY = (int)((int32_t)yy * job->workHeight / job->fullHeight);
+    }
     if (destY < 0 || destY >= job->workHeight) {
       continue;
     }
     for (uint16_t col = 0; col < w; col++) {
       int xx = (int)x + col;
-      if (xx < 0 || xx >= job->fullWidth || (xx % 4) == 3) {
+      if (xx < 0 || xx >= job->fullWidth) {
         continue;
       }
-      int destX = xx - xx / 4;
+      int destX;
+      if (packed) {
+        if ((xx % 4) == 3) {
+          continue;
+        }
+        destX = xx - xx / 4;
+      } else {
+        destX = (int)((int32_t)xx * job->workWidth / job->fullWidth);
+        int x0 = (int)(((int32_t)destX * job->fullWidth + job->workWidth - 1) / job->workWidth);
+        int x1 = (int)(((int32_t)(destX + 1) * job->fullWidth - 1) / job->workWidth);
+        int y0 = (int)(((int32_t)destY * job->fullHeight + job->workHeight - 1) / job->workHeight);
+        int y1 = (int)(((int32_t)(destY + 1) * job->fullHeight - 1) / job->workHeight);
+        if (xx != (x0 + x1) / 2 || yy != (y0 + y1) / 2) {
+          continue;
+        }
+      }
       if (destX < 0 || destX >= job->workWidth) {
         continue;
       }
@@ -433,27 +514,99 @@ static void pushSegment(Segment *segments, int *count, Segment segment) {
   }
 }
 
-static void houghSegments(const uint8_t *mask, int width, int height, char kind, Segment *segments, int *count) {
+struct Plane {
+  int fd;
+  int width;
+  int height;
+};
+
+// O DMA do cartão falha com buffer na PSRAM acima de 48 KB. Cada linha passa
+// por 512 bytes na RAM interna.
+static bool planeTransfer(const Plane *plane, int y, uint8_t *row, bool writing) {
+  if (plane == nullptr || plane->fd < 0 || row == nullptr || y < 0 || y >= plane->height) {
+    return false;
+  }
+  if (lseek(plane->fd, (off_t)y * plane->width, SEEK_SET) < 0) {
+    return false;
+  }
+  alignas(16) static uint8_t block[512];
+  size_t done = 0;
+  size_t width = (size_t)plane->width;
+  while (done < width) {
+    size_t ask = width - done;
+    if (ask > sizeof(block)) {
+      ask = sizeof(block);
+    }
+    if (writing) {
+      memcpy(block, row + done, ask);
+      int wrote = ::write(plane->fd, block, ask);
+      if (wrote != (int)ask) {
+        return false;
+      }
+    } else {
+      int read = ::read(plane->fd, block, ask);
+      if (read != (int)ask) {
+        return false;
+      }
+      memcpy(row + done, block, ask);
+    }
+    done += ask;
+  }
+  return true;
+}
+
+static bool planeRead(const Plane *plane, int y, uint8_t *row) {
+  return planeTransfer(plane, y, row, false);
+}
+
+static bool planeWrite(const Plane *plane, int y, const uint8_t *row) {
+  return planeTransfer(plane, y, const_cast<uint8_t *>(row), true);
+}
+
+static void houghSegments(const uint8_t *mask, int width, int height, char kind, Segment *segments, int *count, Point *points, Point *selected, uint16_t *accumulator, size_t accumulatorCount, const Plane *plane, uint8_t *rowBuf) {
   int total = 0;
-  int pixels = width * height;
-  for (int index = 0; index < pixels; index++) {
-    if (mask[index]) {
-      total += 1;
+  if (plane == nullptr) {
+    int pixels = width * height;
+    for (int index = 0; index < pixels; index++) {
+      if (mask[index]) {
+        total += 1;
+      }
+    }
+  } else {
+    for (int y = 0; y < height; y++) {
+      if (!planeRead(plane, y, rowBuf)) {
+        return;
+      }
+      for (int x = 0; x < width; x++) {
+        if (rowBuf[x]) {
+          total += 1;
+        }
+      }
+      if ((y & 31) == 0) {
+        delay(1);
+      }
     }
   }
   if (total < 2) {
     return;
   }
-  int stride = total > kMaxPoints ? (total + kMaxPoints - 1) / kMaxPoints : 1;
-  Point *points = (Point *)gridAlloc(sizeof(Point) * (size_t)kMaxPoints);
-  if (points == nullptr) {
+  int stride = total > kPointCap ? (total + kPointCap - 1) / kPointCap : 1;
+  if (points == nullptr || selected == nullptr || accumulator == nullptr) {
     return;
   }
   int pointCount = 0;
   int seen = 0;
-  for (int y = 0; y < height && pointCount < kMaxPoints; y++) {
-    const uint8_t *row = mask + (size_t)y * width;
-    for (int x = 0; x < width && pointCount < kMaxPoints; x++) {
+  for (int y = 0; y < height && pointCount < kPointCap; y++) {
+    const uint8_t *row = nullptr;
+    if (plane == nullptr) {
+      row = mask + (size_t)y * width;
+    } else {
+      if (!planeRead(plane, y, rowBuf)) {
+        return;
+      }
+      row = rowBuf;
+    }
+    for (int x = 0; x < width && pointCount < kPointCap; x++) {
       if (!row[x]) {
         continue;
       }
@@ -485,9 +638,8 @@ static void houghSegments(const uint8_t *mask, int width, int height, char kind,
   }
   int diag = (int)hypotf((float)width, (float)height) + 1;
   int rhoCount = diag * 2 + 1;
-  uint16_t *accumulator = (uint16_t *)gridAlloc(sizeof(uint16_t) * (size_t)thetaCount * (size_t)rhoCount);
-  if (accumulator == nullptr) {
-    free(points);
+  if ((size_t)thetaCount * (size_t)rhoCount > accumulatorCount) {
+    Serial.println("Grade: Hough maior que a arena");
     return;
   }
   memset(accumulator, 0, sizeof(uint16_t) * (size_t)thetaCount * (size_t)rhoCount);
@@ -535,7 +687,11 @@ static void houghSegments(const uint8_t *mask, int width, int height, char kind,
     const uint16_t *row = accumulator + (size_t)theta * rhoCount;
     for (int rho = 2; rho < rhoCount - 2; rho++) {
       int votes = row[rho];
-      if (votes < 50 || votes < row[rho - 1] || votes < row[rho + 1]) {
+      int minVotes = width / 24;
+      if (minVotes < 24) {
+        minVotes = 24;
+      }
+      if (votes < minVotes || votes < row[rho - 1] || votes < row[rho + 1]) {
         continue;
       }
       Peak peak = {votes, thetaOf[theta], rho - diag};
@@ -555,8 +711,6 @@ static void houghSegments(const uint8_t *mask, int width, int height, char kind,
       }
     }
   }
-  free(accumulator);
-
   for (int index = 1; index < peakCount; index++) {
     Peak key = peaks[index];
     int slot = index;
@@ -598,11 +752,6 @@ static void houghSegments(const uint8_t *mask, int width, int height, char kind,
   int maxGap = width * 16 / 1000;
   if (maxGap < 15) {
     maxGap = 15;
-  }
-  Point *selected = (Point *)gridAlloc(sizeof(Point) * (size_t)pointCount);
-  if (selected == nullptr) {
-    free(points);
-    return;
   }
   for (int peak = 0; peak < keptCount; peak++) {
     float radians = (float)kept[peak].theta * (float)M_PI / 180.0f;
@@ -653,8 +802,6 @@ static void houghSegments(const uint8_t *mask, int width, int height, char kind,
     }
     delay(1);
   }
-  free(selected);
-  free(points);
 }
 
 static int clusterSegments(const Segment *segments, int count, char kind, float tolerance, int *groupOf) {
@@ -832,14 +979,14 @@ static int collectLines(const Segment *segments, int count, char kind, float min
   return found;
 }
 
-static int buildMask(uint8_t *gray, uint8_t *work, uint8_t *extra, int width, int height) {
+static int buildMask(uint8_t *gray, uint8_t *extra, uint8_t *row, uint8_t *tile, int tileWidth, int width, int height) {
   int count = width * height;
-  blur(gray, extra, work, width, height, 1.1f);
+  blur(gray, extra, tile, tileWidth, width, height, 1.1f);
   float sigma = (float)width * 0.025f;
   if (sigma < 20.0f) {
     sigma = 20.0f;
   }
-  blur(extra, gray, work, width, height, sigma);
+  blur(extra, gray, tile, tileWidth, width, height, sigma);
   for (int index = 0; index < count; index++) {
     int light = gray[index];
     if (light < 1) {
@@ -855,8 +1002,8 @@ static int buildMask(uint8_t *gray, uint8_t *work, uint8_t *extra, int width, in
   if ((kernel & 1) == 0) {
     kernel += 1;
   }
-  rectExtreme(extra, gray, work, width, height, kernel, kernel, true);
-  rectExtreme(gray, gray, work, width, height, kernel, kernel, false);
+  rectExtreme(extra, gray, row, tile, tileWidth, width, height, kernel, kernel, true);
+  rectExtreme(gray, gray, row, tile, tileWidth, width, height, kernel, kernel, false);
   for (int index = 0; index < count; index++) {
     int closed = gray[index];
     int flat = extra[index];
@@ -869,28 +1016,27 @@ static int buildMask(uint8_t *gray, uint8_t *work, uint8_t *extra, int width, in
   return kernel;
 }
 
-static void opening(const uint8_t *mask, uint8_t *hold, uint8_t *opened, int width, int height, int kernelW, int kernelH) {
+static void opening(const uint8_t *mask, uint8_t *opened, uint8_t *row, uint8_t *tile, int tileWidth, int width, int height, int kernelW, int kernelH) {
   for (int y = 0; y < height; y++) {
-    extremeHorizontal(mask + (size_t)y * width, hold + (size_t)y * width, width, kernelW, false);
-  }
-  for (int y = 0; y < height; y++) {
-    extremeVerticalRow(hold, opened + (size_t)y * width, width, height, y, kernelH, false);
+    extremeHorizontal(mask + (size_t)y * width, opened + (size_t)y * width, width, kernelW, false);
     if ((y & 15) == 0) {
       delay(1);
     }
   }
+  extremeVerticalInPlace(opened, tile, tileWidth, width, height, kernelH, false);
   for (int y = 0; y < height; y++) {
-    extremeHorizontal(opened + (size_t)y * width, hold + (size_t)y * width, width, kernelW, true);
-  }
-  for (int y = 0; y < height; y++) {
-    extremeVerticalRow(hold, opened + (size_t)y * width, width, height, y, kernelH, true);
+    memcpy(row, opened + (size_t)y * width, (size_t)width);
+    extremeHorizontal(row, opened + (size_t)y * width, width, kernelW, true);
     if ((y & 15) == 0) {
       delay(1);
     }
   }
+  extremeVerticalInPlace(opened, tile, tileWidth, width, height, kernelH, true);
 }
 
-static int cellsFromMask(const uint8_t *mask, uint8_t *work, uint8_t *hold, int width, int height, int fullWidth, int fullHeight, GridCell *cells, int maxCells) {
+static int fitCells(Segment *segments, int segmentCount, int width, int height, int fullWidth, int fullHeight, GridCell *cells, int maxCells);
+
+static int cellsFromMask(const uint8_t *mask, uint8_t *opened, uint8_t *row, uint8_t *tile, int tileWidth, Point *points, Point *selected, uint16_t *accumulator, size_t accumulatorCount, int width, int height, int fullWidth, int fullHeight, GridCell *cells, int maxCells) {
   int horizontalLength = (int)lroundf((float)width * 0.032f);
   if (horizontalLength < 31) {
     horizontalLength = 31;
@@ -901,11 +1047,15 @@ static int cellsFromMask(const uint8_t *mask, uint8_t *work, uint8_t *hold, int 
   }
   Segment segments[kMaxSegments];
   int segmentCount = 0;
-  opening(mask, hold, work, width, height, horizontalLength, 3);
-  houghSegments(work, width, height, 'h', segments, &segmentCount);
-  opening(mask, hold, work, width, height, 3, verticalLength);
-  houghSegments(work, width, height, 'v', segments, &segmentCount);
+  opening(mask, opened, row, tile, tileWidth, width, height, horizontalLength, 3);
+  houghSegments(opened, width, height, 'h', segments, &segmentCount, points, selected, accumulator, accumulatorCount, nullptr, nullptr);
+  opening(mask, opened, row, tile, tileWidth, width, height, 3, verticalLength);
+  houghSegments(opened, width, height, 'v', segments, &segmentCount, points, selected, accumulator, accumulatorCount, nullptr, nullptr);
 
+  return fitCells(segments, segmentCount, width, height, fullWidth, fullHeight, cells, maxCells);
+}
+
+static int fitCells(Segment *segments, int segmentCount, int width, int height, int fullWidth, int fullHeight, GridCell *cells, int maxCells) {
   float tolerance = (float)width * 0.01f;
   if (tolerance < 10.0f) {
     tolerance = 10.0f;
@@ -979,7 +1129,7 @@ static int cellsFromMask(const uint8_t *mask, uint8_t *work, uint8_t *hold, int 
   return found;
 }
 
-int findTrapCells(const uint8_t *jpeg, size_t length, GridCell *cells, int maxCells) {
+static int findTrapCellsInRam(const uint8_t *jpeg, size_t length, GridCell *cells, int maxCells) {
   if (jpeg == nullptr || length < 32 || cells == nullptr || maxCells < 1) {
     return 0;
   }
@@ -994,35 +1144,610 @@ int findTrapCells(const uint8_t *jpeg, size_t length, GridCell *cells, int maxCe
   if (workWidth < 64 || workHeight < 64) {
     return 0;
   }
-  size_t bytes = (size_t)workWidth * (size_t)workHeight;
-  uint8_t *gray = (uint8_t *)gridAlloc(bytes);
-  uint8_t *work = (uint8_t *)gridAlloc(bytes);
-  uint8_t *extra = (uint8_t *)gridAlloc(bytes);
-  if (gray == nullptr || work == nullptr || extra == nullptr) {
-    free(gray);
-    free(work);
-    free(extra);
-    Serial.println("Grade: sem memória para a foto");
+  size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+  size_t budget = largest > 16384 ? largest - 16384 : largest;
+  while (workWidth >= 96 && arenaBytesFor(workWidth, workHeight) > budget) {
+    int nextWidth = workWidth - 8;
+    int nextHeight = (int)((int32_t)fullHeight * nextWidth / fullWidth);
+    if (nextWidth < 96 || nextHeight < 64) {
+      break;
+    }
+    workWidth = nextWidth;
+    workHeight = nextHeight;
+  }
+  size_t bytes = arenaBytesFor(workWidth, workHeight);
+  if (bytes > budget) {
+    Serial.printf(
+        "Grade: sem memória para a foto (%u bytes, maior bloco %u)\n",
+        (unsigned)bytes,
+        (unsigned)largest);
     return 0;
   }
-  memset(gray, 0, bytes);
+  uint8_t *arena = (uint8_t *)gridAlloc(bytes);
+  if (arena == nullptr) {
+    Serial.printf(
+        "Grade: sem memória para a foto (%u bytes, maior bloco %u)\n",
+        (unsigned)bytes,
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    return 0;
+  }
+  size_t pixels = (size_t)workWidth * (size_t)workHeight;
+  uint8_t *gray = arena;
+  uint8_t *extra = arena + pixels;
+  uint8_t *row = extra + pixels;
+  uint8_t *tile = row + workWidth;
+  Point *points = (Point *)align4(tile + (size_t)kTileWidth * (size_t)workHeight);
+  Point *selected = points + kPointCap;
+  uint16_t *accumulator = (uint16_t *)align4((uint8_t *)(selected + kPointCap));
+  size_t accumulatorCount = houghBins(workWidth, workHeight);
+  memset(gray, 0, pixels);
   GrayWrite grayJob = {jpeg, length, gray, fullWidth, fullHeight, workWidth, workHeight};
   uint32_t started = millis();
+  Serial.printf("Grade: trabalho %dx%d (%u bytes, bloco %u)\n", workWidth, workHeight, (unsigned)bytes, (unsigned)largest);
   bool decoded = esp_jpg_decode(length, JPG_SCALE_NONE, readJpeg, writeGray, &grayJob) == ESP_OK;
   if (!decoded) {
-    free(gray);
-    free(work);
-    free(extra);
+    free(arena);
     Serial.println("Grade: falha ao decodificar");
     return 0;
   }
-  buildMask(gray, work, extra, workWidth, workHeight);
-  int found = cellsFromMask(gray, work, extra, workWidth, workHeight, fullWidth, fullHeight, cells, maxCells);
-  free(gray);
-  free(work);
-  free(extra);
+  buildMask(gray, extra, row, tile, kTileWidth, workWidth, workHeight);
+  int found = cellsFromMask(
+      gray,
+      extra,
+      row,
+      tile,
+      kTileWidth,
+      points,
+      selected,
+      accumulator,
+      accumulatorCount,
+      workWidth,
+      workHeight,
+      fullWidth,
+      fullHeight,
+      cells,
+      maxCells);
+  free(arena);
   Serial.printf("Grade: %d quadrados em %lu ms\n", found, (unsigned long)(millis() - started));
   return found;
+}
+
+struct SlideBuf {
+  uint8_t *strip;
+  uint8_t *delayRows;
+  uint8_t *out;
+  uint8_t *extra;
+  int width;
+};
+
+struct KernelCtx {
+  const uint16_t *kernel;
+  int radius;
+};
+
+struct ExtremeCtx {
+  int kernel;
+  bool maximum;
+};
+
+struct CardDecode {
+  const uint8_t *jpeg;
+  size_t length;
+  Plane *plane;
+  uint8_t *band;
+  uint16_t filled[48];
+  int bandRows;
+  int origin;
+  bool ok;
+};
+
+static int edgeIndex(int index, int limit, bool mirrored) {
+  if (mirrored) {
+    return reflect(index, limit);
+  }
+  if (index < 0) {
+    return 0;
+  }
+  if (index >= limit) {
+    return limit - 1;
+  }
+  return index;
+}
+
+static bool loadPlaneRow(const Plane *plane, int index, bool mirrored, uint8_t *dest) {
+  return planeRead(plane, edgeIndex(index, plane->height, mirrored), dest);
+}
+
+static bool verticalSlide(Plane *src, Plane *dst, int left, int right, bool mirrored, SlideBuf *buf, void (*apply)(uint8_t **rows, int count, int width, uint8_t *out, void *ctx), void *ctx, const char *label) {
+  int window = left + right + 1;
+  if (window < 1 || window > kKernelCap || left > kRadiusCap || buf->width != src->width) {
+    return false;
+  }
+  int delayN = src->fd == dst->fd ? left : 0;
+  int head = 0;
+  for (int slot = 0; slot < window; slot++) {
+    if (!loadPlaneRow(src, slot - left, mirrored, buf->strip + (size_t)slot * buf->width)) {
+      return false;
+    }
+  }
+  uint8_t *rows[kKernelCap];
+  for (int y = 0; y < src->height; y++) {
+    for (int logical = 0; logical < window; logical++) {
+      int slot = (head + logical) % window;
+      rows[logical] = buf->strip + (size_t)slot * buf->width;
+    }
+    apply(rows, window, buf->width, buf->out, ctx);
+    if (delayN == 0) {
+      if (!planeWrite(dst, y, buf->out)) {
+        return false;
+      }
+    } else {
+      int slot = y % delayN;
+      if (y >= delayN) {
+        if (!planeWrite(dst, y - delayN, buf->delayRows + (size_t)slot * buf->width)) {
+          return false;
+        }
+      }
+      memcpy(buf->delayRows + (size_t)slot * buf->width, buf->out, (size_t)buf->width);
+    }
+    if (y + 1 < src->height) {
+      int oldest = head;
+      head = (head + 1) % window;
+      if (!loadPlaneRow(src, y + right + 1, mirrored, buf->strip + (size_t)oldest * buf->width)) {
+        return false;
+      }
+    }
+    if ((y & 15) == 0) {
+      delay(1);
+    }
+    if (label != nullptr && (y % 400) == 0) {
+      Serial.printf("Grade: %s %d/%d\n", label, y, src->height);
+    }
+  }
+  int firstPending = delayN > 0 && delayN < src->height ? src->height - delayN : 0;
+  if (delayN == 0) {
+    firstPending = src->height;
+  }
+  for (int y = firstPending; y < src->height; y++) {
+    int slot = y % delayN;
+    if (!planeWrite(dst, y, buf->delayRows + (size_t)slot * buf->width)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool horizontalMap(Plane *src, Plane *dst, SlideBuf *buf, void (*apply)(const uint8_t *srcRow, uint8_t *dstRow, int width, void *ctx), void *ctx) {
+  for (int y = 0; y < src->height; y++) {
+    if (!planeRead(src, y, buf->extra)) {
+      return false;
+    }
+    apply(buf->extra, buf->out, src->width, ctx);
+    if (!planeWrite(dst, y, buf->out)) {
+      return false;
+    }
+    if ((y & 31) == 0) {
+      delay(1);
+    }
+  }
+  return true;
+}
+
+static void applyBlurRow(const uint8_t *srcRow, uint8_t *dstRow, int width, void *ctx) {
+  KernelCtx *kernel = (KernelCtx *)ctx;
+  blurHorizontal(srcRow, dstRow, width, 1, kernel->kernel, kernel->radius);
+}
+
+static void applyBlurColumn(uint8_t **rows, int count, int width, uint8_t *out, void *ctx) {
+  KernelCtx *kernel = (KernelCtx *)ctx;
+  for (int x = 0; x < width; x++) {
+    uint32_t sum = 0;
+    for (int sample = 0; sample < count; sample++) {
+      sum += (uint32_t)rows[sample][x] * kernel->kernel[sample];
+    }
+    out[x] = (uint8_t)(sum >> 16);
+  }
+}
+
+static void applyExtremeRow(const uint8_t *srcRow, uint8_t *dstRow, int width, void *ctx) {
+  ExtremeCtx *kernel = (ExtremeCtx *)ctx;
+  extremeHorizontal(srcRow, dstRow, width, kernel->kernel, kernel->maximum);
+}
+
+static void applyExtremeColumn(uint8_t **rows, int count, int width, uint8_t *out, void *ctx) {
+  ExtremeCtx *kernel = (ExtremeCtx *)ctx;
+  for (int x = 0; x < width; x++) {
+    uint8_t value = kernel->maximum ? 0 : 255;
+    for (int sample = 0; sample < count; sample++) {
+      uint8_t pixel = rows[sample][x];
+      if (kernel->maximum) {
+        if (pixel > value) {
+          value = pixel;
+        }
+      } else if (pixel < value) {
+        value = pixel;
+      }
+    }
+    out[x] = value;
+  }
+}
+
+static bool blurPlanes(Plane *src, Plane *horizontal, Plane *vertical, float sigma, SlideBuf *buf, const char *label) {
+  uint16_t kernel[kKernelCap];
+  int radius = buildKernel(sigma, kernel);
+  KernelCtx ctx = {kernel, radius};
+  if (!horizontalMap(src, horizontal, buf, applyBlurRow, &ctx)) {
+    return false;
+  }
+  return verticalSlide(horizontal, vertical, radius, radius, true, buf, applyBlurColumn, &ctx, label);
+}
+
+static bool rectPlane(Plane *src, Plane *dst, int kernelW, int kernelH, bool maximum, SlideBuf *buf) {
+  int left = (kernelH - 1) / 2;
+  int right = kernelH / 2;
+  ExtremeCtx ctx = {kernelW, maximum};
+  if (!horizontalMap(src, dst, buf, applyExtremeRow, &ctx)) {
+    return false;
+  }
+  return verticalSlide(dst, dst, left, right, false, buf, applyExtremeColumn, &ctx, nullptr);
+}
+
+static bool flushCardRow(CardDecode *job) {
+  int slot = job->origin % job->bandRows;
+  if (job->filled[slot] < job->plane->width) {
+    job->ok = false;
+    return false;
+  }
+  if (!planeWrite(job->plane, job->origin, job->band + (size_t)slot * job->plane->width)) {
+    job->ok = false;
+    return false;
+  }
+  memset(job->band + (size_t)slot * job->plane->width, 0, (size_t)job->plane->width);
+  job->filled[slot] = 0;
+  job->origin += 1;
+  if ((job->origin & 31) == 0) {
+    delay(1);
+  }
+  return true;
+}
+
+static bool writeFullGray(void *arg, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t *data) {
+  CardDecode *job = (CardDecode *)arg;
+  if (!job->ok || data == nullptr) {
+    return job->ok;
+  }
+  int width = job->plane->width;
+  int height = job->plane->height;
+  for (uint16_t row = 0; row < h; row++) {
+    int yy = (int)y + row;
+    if (yy < 0 || yy >= height) {
+      continue;
+    }
+    if (yy < job->origin) {
+      job->ok = false;
+      return false;
+    }
+    while (yy >= job->origin + job->bandRows) {
+      if (!flushCardRow(job)) {
+        return false;
+      }
+    }
+    int slot = yy % job->bandRows;
+    for (uint16_t col = 0; col < w; col++) {
+      int xx = (int)x + col;
+      if (xx < 0 || xx >= width) {
+        continue;
+      }
+      const uint8_t *pixel = data + ((size_t)row * w + col) * 3;
+      job->band[(size_t)slot * width + xx] = (uint8_t)((pixel[0] * 30 + pixel[1] * 59 + pixel[2] * 11) / 100);
+      if (job->filled[slot] < width) {
+        job->filled[slot] += 1;
+      }
+    }
+  }
+  return true;
+}
+
+static void closeCard(bool *mounted, int *fdA, int *fdB, uint8_t **scratch, uint8_t **hough) {
+  if (*fdA >= 0) {
+    ::close(*fdA);
+    *fdA = -1;
+  }
+  if (*fdB >= 0) {
+    ::close(*fdB);
+    *fdB = -1;
+  }
+  if (*mounted) {
+    SD_MMC.remove("/grid_a.raw");
+    SD_MMC.remove("/grid_b.raw");
+    SD_MMC.end();
+    *mounted = false;
+  }
+  free(*scratch);
+  free(*hough);
+  *scratch = nullptr;
+  *hough = nullptr;
+}
+
+static bool openingPlane(Plane *mask, Plane *opened, int kernelW, int kernelH, SlideBuf *buf) {
+  if (!rectPlane(mask, opened, kernelW, kernelH, false, buf)) {
+    return false;
+  }
+  return rectPlane(opened, opened, kernelW, kernelH, true, buf);
+}
+
+// -1 pede a escala reduzida na PSRAM. Zero ou mais é o resultado em resolução cheia.
+static int findTrapCellsOnCard(const uint8_t *jpeg, size_t length, GridCell *cells, int maxCells) {
+  int width = 0;
+  int height = 0;
+  if (!jpegDimensions(jpeg, length, &width, &height) || width < 64 || height < 64 || width > 2000 || height > 1600) {
+    return -1;
+  }
+  size_t slideBytes = (size_t)(kKernelCap + kRadiusCap + 2) * (size_t)width;
+  size_t houghBytes = sizeof(uint16_t) * houghBins(width, height) + sizeof(Point) * (size_t)kPointCap * 2 + (size_t)width + 32;
+  size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+  if (slideBytes + 8192 > largest || houghBytes + 8192 > largest) {
+    Serial.printf("Grade: faixa não cabe (%u, bloco %u)\n", (unsigned)slideBytes, (unsigned)largest);
+    return -1;
+  }
+  bool mounted = false;
+  int fdA = -1;
+  int fdB = -1;
+  uint8_t *scratch = nullptr;
+  uint8_t *hough = nullptr;
+  pinMode(LORA_NSS, OUTPUT);
+  digitalWrite(LORA_NSS, HIGH);
+  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0) || !SD_MMC.begin("/sdcard", true, false, SD_FREQ_KHZ)) {
+    Serial.println("Grade: cartão indisponível, escala reduzida");
+    return -1;
+  }
+  mounted = true;
+  delay(20);
+  fdA = ::open("/sdcard/grid_a.raw", O_RDWR | O_CREAT | O_TRUNC, 0666);
+  fdB = ::open("/sdcard/grid_b.raw", O_RDWR | O_CREAT | O_TRUNC, 0666);
+  if (fdA < 0 || fdB < 0) {
+    Serial.printf("Grade: não abriu o temporário (%d)\n", errno);
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  Plane planeA = {fdA, width, height};
+  Plane planeB = {fdB, width, height};
+  uint32_t started = millis();
+  Serial.printf("Grade: foto %dx%d no cartão\n", width, height);
+  const int bandRows = 48;
+  uint8_t *band = (uint8_t *)gridAlloc((size_t)bandRows * (size_t)width);
+  if (band == nullptr) {
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  CardDecode decode = {};
+  decode.jpeg = jpeg;
+  decode.length = length;
+  decode.plane = &planeA;
+  decode.band = band;
+  decode.bandRows = bandRows;
+  decode.origin = 0;
+  decode.ok = true;
+  memset(band, 0, (size_t)bandRows * (size_t)width);
+  bool decoded = esp_jpg_decode(length, JPG_SCALE_NONE, readJpeg, writeFullGray, &decode) == ESP_OK && decode.ok;
+  if (decoded) {
+    while (decode.origin < height) {
+      if (!flushCardRow(&decode)) {
+        decoded = false;
+        break;
+      }
+    }
+  }
+  free(band);
+  if (!decoded) {
+    Serial.println("Grade: falha ao gravar o cinza, escala reduzida");
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+
+  scratch = (uint8_t *)gridAlloc(slideBytes);
+  if (scratch == nullptr) {
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  SlideBuf slide = {};
+  slide.strip = scratch;
+  slide.delayRows = scratch + (size_t)kKernelCap * (size_t)width;
+  slide.out = slide.delayRows + (size_t)kRadiusCap * (size_t)width;
+  slide.extra = slide.out + (size_t)width;
+  slide.width = width;
+  bool piped = blurPlanes(&planeA, &planeB, &planeA, 1.1f, &slide, "desfoque");
+  float sigma = (float)width * 0.025f;
+  if (sigma < 20.0f) {
+    sigma = 20.0f;
+  }
+  piped = piped && blurPlanes(&planeA, &planeB, &planeB, sigma, &slide, "luz");
+  if (piped) {
+    for (int y = 0; y < height && piped; y++) {
+      if (!planeRead(&planeA, y, slide.extra) || !planeRead(&planeB, y, slide.out)) {
+        piped = false;
+        break;
+      }
+      for (int x = 0; x < width; x++) {
+        int light = slide.out[x];
+        if (light < 1) {
+          light = 1;
+        }
+        int flat = slide.extra[x] * 255 / light;
+        slide.extra[x] = (uint8_t)(flat > 255 ? 255 : flat);
+      }
+      if (!planeWrite(&planeA, y, slide.extra)) {
+        piped = false;
+        break;
+      }
+      if ((y & 31) == 0) {
+        delay(1);
+      }
+    }
+  }
+  int kernel = (int)lroundf((float)width * 15.0f / 1600.0f);
+  if (kernel < 9) {
+    kernel = 9;
+  }
+  if ((kernel & 1) == 0) {
+    kernel += 1;
+  }
+  piped = piped && rectPlane(&planeA, &planeB, kernel, kernel, true, &slide);
+  piped = piped && rectPlane(&planeB, &planeB, kernel, kernel, false, &slide);
+  uint32_t hist[256];
+  memset(hist, 0, sizeof(hist));
+  if (piped) {
+    for (int y = 0; y < height && piped; y++) {
+      if (!planeRead(&planeA, y, slide.extra) || !planeRead(&planeB, y, slide.out)) {
+        piped = false;
+        break;
+      }
+      for (int x = 0; x < width; x++) {
+        int closed = slide.out[x];
+        int flat = slide.extra[x];
+        uint8_t value = (uint8_t)(closed > flat ? closed - flat : 0);
+        slide.out[x] = value;
+        hist[value] += 1;
+      }
+      if (!planeWrite(&planeB, y, slide.out)) {
+        piped = false;
+        break;
+      }
+      if ((y & 31) == 0) {
+        delay(1);
+      }
+    }
+  }
+  if (!piped) {
+    Serial.println("Grade: falha no cartão, escala reduzida");
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  int threshold = 0;
+  {
+    uint64_t sumAll = 0;
+    int count = width * height;
+    for (int level = 0; level < 256; level++) {
+      sumAll += (uint64_t)level * hist[level];
+    }
+    uint64_t sumBack = 0;
+    uint32_t weightBack = 0;
+    double best = -1.0;
+    for (int level = 0; level < 256; level++) {
+      weightBack += hist[level];
+      if (weightBack == 0) {
+        continue;
+      }
+      uint32_t weightFore = (uint32_t)count - weightBack;
+      if (weightFore == 0) {
+        break;
+      }
+      sumBack += (uint64_t)level * hist[level];
+      double meanBack = (double)sumBack / (double)weightBack;
+      double meanFore = (double)(sumAll - sumBack) / (double)weightFore;
+      double variance = (double)weightBack * (double)weightFore * (meanBack - meanFore) * (meanBack - meanFore);
+      if (variance > best) {
+        best = variance;
+        threshold = level;
+      }
+    }
+  }
+  for (int y = 0; y < height; y++) {
+    if (!planeRead(&planeB, y, slide.out)) {
+      closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+      return -1;
+    }
+    for (int x = 0; x < width; x++) {
+      slide.out[x] = slide.out[x] > threshold ? 255 : 0;
+    }
+    if (!planeWrite(&planeA, y, slide.out)) {
+      closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+      return -1;
+    }
+    if ((y & 31) == 0) {
+      delay(1);
+    }
+  }
+  free(scratch);
+  scratch = nullptr;
+
+  uint8_t *rowBuf = nullptr;
+  Point *points = nullptr;
+  Point *selected = nullptr;
+  uint16_t *accumulator = nullptr;
+  size_t accumulatorCount = houghBins(width, height);
+  int horizontalLength = (int)lroundf((float)width * 0.032f);
+  if (horizontalLength < 31) {
+    horizontalLength = 31;
+  }
+  int verticalLength = (int)lroundf((float)height * 0.042f);
+  if (verticalLength < 31) {
+    verticalLength = 31;
+  }
+  scratch = (uint8_t *)gridAlloc(slideBytes);
+  if (scratch == nullptr) {
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  slide.strip = scratch;
+  slide.delayRows = scratch + (size_t)kKernelCap * (size_t)width;
+  slide.out = slide.delayRows + (size_t)kRadiusCap * (size_t)width;
+  slide.extra = slide.out + (size_t)width;
+  Segment segments[kMaxSegments];
+  int segmentCount = 0;
+  bool opened = openingPlane(&planeA, &planeB, horizontalLength, 3, &slide);
+  free(scratch);
+  scratch = nullptr;
+  hough = (uint8_t *)gridAlloc(houghBytes);
+  if (!opened || hough == nullptr) {
+    Serial.println("Grade: falha na abertura, escala reduzida");
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  rowBuf = hough;
+  points = (Point *)align4(rowBuf + width);
+  selected = points + kPointCap;
+  accumulator = (uint16_t *)align4((uint8_t *)(selected + kPointCap));
+  houghSegments(nullptr, width, height, 'h', segments, &segmentCount, points, selected, accumulator, accumulatorCount, &planeB, rowBuf);
+  free(hough);
+  hough = nullptr;
+  scratch = (uint8_t *)gridAlloc(slideBytes);
+  if (scratch == nullptr) {
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  slide.strip = scratch;
+  slide.delayRows = scratch + (size_t)kKernelCap * (size_t)width;
+  slide.out = slide.delayRows + (size_t)kRadiusCap * (size_t)width;
+  slide.extra = slide.out + (size_t)width;
+  opened = openingPlane(&planeA, &planeB, 3, verticalLength, &slide);
+  free(scratch);
+  scratch = nullptr;
+  hough = (uint8_t *)gridAlloc(houghBytes);
+  if (!opened || hough == nullptr) {
+    closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+    return -1;
+  }
+  rowBuf = hough;
+  points = (Point *)align4(rowBuf + width);
+  selected = points + kPointCap;
+  accumulator = (uint16_t *)align4((uint8_t *)(selected + kPointCap));
+  houghSegments(nullptr, width, height, 'v', segments, &segmentCount, points, selected, accumulator, accumulatorCount, &planeB, rowBuf);
+  int found = fitCells(segments, segmentCount, width, height, width, height, cells, maxCells);
+  closeCard(&mounted, &fdA, &fdB, &scratch, &hough);
+  Serial.printf("Grade: %d quadrados em %lu ms\n", found, (unsigned long)(millis() - started));
+  return found;
+}
+
+int findTrapCells(const uint8_t *jpeg, size_t length, GridCell *cells, int maxCells) {
+  if (jpeg == nullptr || length < 32 || cells == nullptr || maxCells < 1) {
+    return 0;
+  }
+  int fromCard = findTrapCellsOnCard(jpeg, length, cells, maxCells);
+  if (fromCard >= 0) {
+    return fromCard;
+  }
+  return findTrapCellsInRam(jpeg, length, cells, maxCells);
 }
 
 static uint8_t sampleChannel(const uint8_t *rgb, int width, int height, int x, int y, int channel) {
