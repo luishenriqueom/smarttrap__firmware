@@ -7,11 +7,16 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_camera.h>
+#include <esp_heap_caps.h>
+#include <fcntl.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 
 #include "config.h"
@@ -68,6 +73,11 @@ static framesize_t activeSize = FRAMESIZE_SVGA;
 static char activeToken[8] = "svga";
 static uint8_t activeQuality = 12;
 static uint32_t activeSleep = SLEEP_FALLBACK_SECONDS;
+static int nightStartMinute = NIGHT_START_MINUTE;
+static int nightEndMinute = NIGHT_END_MINUTE;
+static bool nightPause = true;
+static bool calibrationRequested = false;
+static bool calibrationHeard = false;
 
 static void loadStoredSleep() {
   Preferences prefs;
@@ -79,6 +89,57 @@ static void loadStoredSleep() {
   if (stored >= 60 && stored <= 86400) {
     activeSleep = stored;
   }
+}
+
+static bool validMinute(int minute) {
+  return minute >= 0 && minute <= 1439;
+}
+
+static void loadStoredNight() {
+  Preferences prefs;
+  if (!prefs.begin("smarttrap", true)) {
+    return;
+  }
+  bool hasStart = prefs.isKey("n0");
+  bool hasEnd = prefs.isKey("n1");
+  uint16_t start = prefs.getUShort("n0", 0);
+  uint16_t end = prefs.getUShort("n1", 0);
+  bool hasPause = prefs.isKey("np");
+  uint8_t pause = prefs.getUChar("np", 1);
+  prefs.end();
+  if (!hasStart || !hasEnd || start > 1439 || end > 1439) {
+    return;
+  }
+  nightStartMinute = start;
+  nightEndMinute = end;
+  if (hasPause) {
+    nightPause = pause != 0;
+  }
+}
+
+static void storeNight(int start, int end, bool enabled) {
+  if (!validMinute(start) || !validMinute(end)) {
+    return;
+  }
+  if (start == nightStartMinute && end == nightEndMinute && enabled == nightPause) {
+    return;
+  }
+  Preferences prefs;
+  if (!prefs.begin("smarttrap", false)) {
+    return;
+  }
+  prefs.putUShort("n0", (uint16_t)start);
+  prefs.putUShort("n1", (uint16_t)end);
+  prefs.putUChar("np", enabled ? 1 : 0);
+  prefs.end();
+  nightStartMinute = start;
+  nightEndMinute = end;
+  nightPause = enabled;
+  if (!enabled) {
+    Serial.println("Pausa da noite desligada para o próximo ciclo");
+    return;
+  }
+  Serial.printf("Noite %02d:%02d-%02d:%02d gravada para o próximo ciclo\n", start / 60, start % 60, end / 60, end % 60);
 }
 
 static void storeSleep(uint32_t seconds) {
@@ -192,13 +253,19 @@ static bool localCivilTime(struct tm *local) {
 }
 
 static bool inNightWindow(const struct tm *local) {
+  if (!nightPause || nightStartMinute == nightEndMinute) {
+    return false;
+  }
   int minute = local->tm_hour * 60 + local->tm_min;
-  return minute >= NIGHT_START_MINUTE || minute < NIGHT_END_MINUTE;
+  if (nightStartMinute < nightEndMinute) {
+    return minute >= nightStartMinute && minute < nightEndMinute;
+  }
+  return minute >= nightStartMinute || minute < nightEndMinute;
 }
 
 static uint32_t secondsUntilDay(const struct tm *local) {
   int minute = local->tm_hour * 60 + local->tm_min;
-  int until = minute < NIGHT_END_MINUTE ? NIGHT_END_MINUTE - minute : (24 * 60 - minute) + NIGHT_END_MINUTE;
+  int until = minute < nightEndMinute ? nightEndMinute - minute : (24 * 60 - minute) + nightEndMinute;
   uint32_t seconds = (uint32_t)until * 60u;
   if (seconds > (uint32_t)local->tm_sec) {
     seconds -= (uint32_t)local->tm_sec;
@@ -219,7 +286,7 @@ static void pauseForNight(bool maintenance) {
     return;
   }
   uint32_t seconds = secondsUntilDay(&local);
-  Serial.printf("Noite %02d:%02d, sem foto; dorme %lu s até %02d:%02d\n", local.tm_hour, local.tm_min, (unsigned long)seconds, NIGHT_END_MINUTE / 60, NIGHT_END_MINUTE % 60);
+  Serial.printf("Noite %02d:%02d, sem foto; dorme %lu s até %02d:%02d\n", local.tm_hour, local.tm_min, (unsigned long)seconds, nightEndMinute / 60, nightEndMinute % 60);
   enterSleep(seconds);
 }
 
@@ -383,6 +450,35 @@ static bool applyFrameToken(const char *token) {
   return false;
 }
 
+static bool switchFrameTemporary(const char *token) {
+  const FrameOption *option = findFrame(token);
+  if (option == nullptr) {
+    return false;
+  }
+  if (cameraReady && strcmp(activeToken, option->token) == 0) {
+    return true;
+  }
+  framesize_t previousSize = activeSize;
+  char previousToken[8];
+  strncpy(previousToken, activeToken, sizeof(previousToken));
+  previousToken[sizeof(previousToken) - 1] = '\0';
+  if (cameraReady) {
+    esp_camera_deinit();
+    cameraReady = false;
+  }
+  activeSize = option->size;
+  rememberToken(option->token);
+  if (initCamera()) {
+    discardFrames(2);
+    return true;
+  }
+  esp_camera_deinit();
+  activeSize = previousSize;
+  rememberToken(previousToken);
+  initCamera();
+  return false;
+}
+
 static bool waitForWifi(uint32_t timeoutMs) {
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
@@ -467,6 +563,29 @@ static bool jsonString(const String &body, const char *key, char *out, size_t ou
   return true;
 }
 
+static int jsonBool(const String &body, const char *key) {
+  String needle = String("\"") + key + "\"";
+  int at = body.indexOf(needle);
+  if (at < 0) {
+    return -1;
+  }
+  at = body.indexOf(':', at + needle.length());
+  if (at < 0) {
+    return -1;
+  }
+  at++;
+  while (at < (int)body.length() && (body[at] == ' ' || body[at] == '\t')) {
+    at++;
+  }
+  if (body.startsWith("true", at)) {
+    return 1;
+  }
+  if (body.startsWith("false", at)) {
+    return 0;
+  }
+  return -1;
+}
+
 static int jsonInt(const String &body, const char *key) {
   String needle = String("\"") + key + "\"";
   int at = body.indexOf(needle);
@@ -481,6 +600,7 @@ static int jsonInt(const String &body, const char *key) {
 }
 
 static bool fetchCameraConfig(char *token, size_t tokenLen, int *quality, int *sleepSeconds) {
+  calibrationRequested = false;
   String url = apiBase() + "/api/v1/ingest/config?device_code=" + DEVICE_CODE + "&device_time=" + String(unixNow()) + "&operating_mode=" + modeToken(activeMode);
   WiFiClient plain;
   WiFiClientSecure secure;
@@ -505,8 +625,16 @@ static bool fetchCameraConfig(char *token, size_t tokenLen, int *quality, int *s
   if (jsonString(body, "operating_mode", modeName, sizeof(modeName))) {
     storeMode(modeFromToken(modeName));
   }
+  int nightStart = jsonInt(body, "night_start_minute");
+  int nightEnd = jsonInt(body, "night_end_minute");
+  int nightEnabled = jsonBool(body, "night_pause");
+  if (validMinute(nightStart) && validMinute(nightEnd)) {
+    bool enabled = nightEnabled < 0 ? nightPause : nightEnabled == 1;
+    storeNight(nightStart, nightEnd, enabled);
+  }
   *quality = jsonInt(body, "jpeg_quality");
   *sleepSeconds = jsonInt(body, "sleep_seconds");
+  calibrationRequested = jsonBool(body, "calibrate") == 1;
   return jsonString(body, "frame_size", token, tokenLen);
 }
 
@@ -694,6 +822,105 @@ static bool uploadJpeg(const uint8_t *data, size_t length, const char *detection
   return sent;
 }
 
+static bool postCalibrationJpeg(const char *path, const uint8_t *data, size_t length, String *response) {
+  const String boundary = "SmartTrapBoundary7f3a9c";
+  String head = "--" + boundary + "\r\n"
+                "Content-Disposition: form-data; name=\"device_code\"\r\n\r\n" +
+                String(DEVICE_CODE) + "\r\n--" + boundary + "\r\n"
+                "Content-Disposition: form-data; name=\"image\"; filename=\"frame.jpg\"\r\n"
+                "Content-Type: image/jpeg\r\n\r\n";
+  String tail = "\r\n--" + boundary + "--\r\n";
+  size_t total = head.length() + length + tail.length();
+  uint8_t *body = (uint8_t *)ps_malloc(total);
+  if (body == nullptr) {
+    body = (uint8_t *)malloc(total);
+  }
+  if (body == nullptr) {
+    Serial.println("Calibração: sem memória para o JPEG");
+    return false;
+  }
+  memcpy(body, head.c_str(), head.length());
+  memcpy(body + head.length(), data, length);
+  memcpy(body + head.length() + length, tail.c_str(), tail.length());
+
+  String url = apiBase() + path;
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  HTTPClient http;
+  bool sent = false;
+  if (beginHttp(http, plain, secure, url)) {
+    http.addHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
+    int code = http.POST(body, total);
+    Serial.printf("POST %s -> HTTP %d\n", path, code);
+    if (code == 200 && response != nullptr) {
+      *response = http.getString();
+    }
+    sent = code == 200;
+    http.end();
+  }
+  free(body);
+  return sent;
+}
+
+static void runCalibration() {
+  char restore[8];
+  strncpy(restore, activeToken, sizeof(restore));
+  restore[sizeof(restore) - 1] = '\0';
+  if (!switchFrameTemporary("svga")) {
+    Serial.println("Calibração: câmera recusou svga");
+    return;
+  }
+  Serial.println("Calibração: stream 800x600");
+  const uint32_t idleMs = 180000;
+  uint32_t lastOk = millis();
+  while (millis() - lastOk < idleMs) {
+    uint32_t started = millis();
+    camera_fb_t *frame = esp_camera_fb_get();
+    if (frame == nullptr || frame->format != PIXFORMAT_JPEG || frame->len == 0) {
+      if (frame != nullptr) {
+        esp_camera_fb_return(frame);
+      }
+      delay(200);
+      continue;
+    }
+    String body;
+    bool ok = postCalibrationJpeg("/api/v1/ingest/calibration/frame", frame->buf, frame->len, &body);
+    esp_camera_fb_return(frame);
+    if (!ok) {
+      delay(500);
+      continue;
+    }
+    lastOk = millis();
+    char action[16] = "";
+    jsonString(body, "action", action, sizeof(action));
+    if (strcmp(action, "still") == 0) {
+      if (switchFrameTemporary("uxga")) {
+        camera_fb_t *still = esp_camera_fb_get();
+        if (still != nullptr && still->format == PIXFORMAT_JPEG && still->len > 0) {
+          String ignored;
+          postCalibrationJpeg("/api/v1/ingest/calibration/still", still->buf, still->len, &ignored);
+        }
+        if (still != nullptr) {
+          esp_camera_fb_return(still);
+        }
+        switchFrameTemporary("svga");
+      }
+    } else if (strcmp(action, "save") == 0) {
+      Serial.println("Calibração aceita");
+      break;
+    } else if (strcmp(action, "sleep") == 0) {
+      Serial.println("Calibração cancelada");
+      break;
+    }
+    uint32_t spent = millis() - started;
+    if (spent < 1000) {
+      delay(1000 - spent);
+    }
+  }
+  switchFrameTemporary(restore);
+  Serial.println("Calibração encerrada");
+}
+
 static void releaseSdBus() {
   pinMode(LORA_NSS, OUTPUT);
   digitalWrite(LORA_NSS, HIGH);
@@ -812,6 +1039,7 @@ static bool startLora() {
 }
 
 static bool otaCommandReceived() {
+  calibrationHeard = false;
   uint32_t start = millis();
   while (millis() - start < LORA_RX_WINDOW_MS) {
     int length = LoRa.parsePacket();
@@ -842,6 +1070,9 @@ static bool otaCommandReceived() {
       memcpy(&command, buffer, sizeof(command));
       if (command.magic == SMARTTRAP_MAGIC && command.kind == SMARTTRAP_KIND_OTA) {
         return true;
+      }
+      if (command.magic == SMARTTRAP_MAGIC && command.kind == SMARTTRAP_KIND_CALIBRATE) {
+        calibrationHeard = true;
       }
     }
   }
@@ -897,6 +1128,101 @@ static void markUploaded(const String &jpgPath) {
   SD_MMC.end();
 }
 
+static uint8_t *pendingModelBytes = nullptr;
+static size_t pendingModelLength = 0;
+static String pendingModelMeta;
+static char pendingModelSha[80] = "";
+static bool pendingModelCard = false;
+
+static bool storeModelOnCard(const uint8_t *bytes, size_t length, const String &meta) {
+  if (!mountSd()) {
+    Serial.println("Modelo: cartão indisponível na gravação");
+    return false;
+  }
+  delay(50);
+  int fd = ::open("/sdcard/model.tflite", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd < 0) {
+    Serial.printf("Modelo: não criou /model.tflite (%d)\n", errno);
+    SD_MMC.end();
+    return false;
+  }
+  uint8_t *block = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+  size_t blockCap = 4096;
+  alignas(16) static uint8_t tiny[512];
+  if (block == nullptr) {
+    block = tiny;
+    blockCap = sizeof(tiny);
+  }
+  size_t offset = 0;
+  bool wrote = true;
+  while (offset < length) {
+    size_t ask = length - offset;
+    if (ask > blockCap) {
+      ask = blockCap;
+    }
+    memcpy(block, bytes + offset, ask);
+    int n = ::write(fd, block, ask);
+    if (n != (int)ask) {
+      Serial.printf("Modelo: escrita parou em %u/%u (%d)\n", (unsigned)offset, (unsigned)length, errno);
+      wrote = false;
+      break;
+    }
+    offset += ask;
+  }
+  if (block != tiny) {
+    free(block);
+  }
+  if (wrote) {
+    wrote = fsync(fd) == 0;
+  }
+  ::close(fd);
+  struct stat st;
+  if (wrote) {
+    bool sized = stat("/sdcard/model.tflite", &st) == 0 && (size_t)st.st_size == length;
+    if (!sized) {
+      Serial.printf("Modelo: tamanho no cartão %u, esperado %u\n", (unsigned)(stat("/sdcard/model.tflite", &st) == 0 ? st.st_size : 0), (unsigned)length);
+      wrote = false;
+    }
+  }
+  bool metaOk = false;
+  if (wrote) {
+    File side = SD_MMC.open("/model.json", FILE_WRITE);
+    metaOk = side && side.print(meta) == (int)meta.length();
+    if (side) {
+      side.close();
+    }
+  }
+  if (!wrote || !metaOk) {
+    SD_MMC.remove("/model.tflite");
+    SD_MMC.remove("/model.json");
+  }
+  SD_MMC.end();
+  return wrote && metaOk;
+}
+
+static void flushPendingModel() {
+  if (!pendingModelCard || pendingModelBytes == nullptr) {
+    return;
+  }
+  bool stored = false;
+  for (int attempt = 0; attempt < 2 && !stored; attempt++) {
+    if (attempt > 0) {
+      delay(200);
+    }
+    stored = storeModelOnCard(pendingModelBytes, pendingModelLength, pendingModelMeta);
+  }
+  pendingModelCard = false;
+  if (!stored) {
+    Serial.println("Modelo: cartão não atualizado");
+    return;
+  }
+  Preferences prefs;
+  prefs.begin("smarttrap", false);
+  prefs.putString("sha", pendingModelSha);
+  prefs.end();
+  Serial.printf("Modelo gravado (%u bytes)\n", (unsigned)pendingModelLength);
+}
+
 static bool syncModel() {
   String url = apiBase() + "/api/v1/ingest/models/current?device_code=" + DEVICE_CODE;
   WiFiClient plain;
@@ -926,8 +1252,7 @@ static bool syncModel() {
   prefs.begin("smarttrap", true);
   String current = prefs.getString("sha", "");
   prefs.end();
-  if (current == sha && mountSd() && SD_MMC.exists("/model.tflite")) {
-    SD_MMC.end();
+  if (current == sha && preloadModelFromCard()) {
     Serial.println("Modelo já está no cartão");
     return true;
   }
@@ -945,43 +1270,62 @@ static bool syncModel() {
     http.end();
     return false;
   }
-  if (!mountSd()) {
+  int total = http.getSize();
+  if (total < 32 || total > 1500 * 1024) {
+    Serial.printf("Modelo arquivo: tamanho %d\n", total);
     http.end();
     return false;
   }
-  SD_MMC.remove("/model.tflite.tmp");
-  File model = SD_MMC.open("/model.tflite.tmp", FILE_WRITE);
-  int written = model ? http.writeToStream(&model) : -1;
-  if (model) {
-    model.close();
+  uint8_t *buf = (uint8_t *)heap_caps_malloc((size_t)total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (buf == nullptr) {
+    buf = (uint8_t *)malloc((size_t)total);
+  }
+  if (buf == nullptr) {
+    http.end();
+    Serial.println("Modelo: sem memória");
+    return false;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  size_t got = 0;
+  uint8_t block[1024];
+  uint32_t deadline = millis() + 20000;
+  while (got < (size_t)total && (int32_t)(deadline - millis()) > 0) {
+    if (stream == nullptr || stream->available() <= 0) {
+      if (!http.connected()) {
+        break;
+      }
+      delay(1);
+      continue;
+    }
+    size_t ask = (size_t)total - got;
+    if (ask > sizeof(block)) {
+      ask = sizeof(block);
+    }
+    int n = stream->read(block, ask);
+    if (n <= 0) {
+      delay(1);
+      continue;
+    }
+    memcpy(buf + got, block, (size_t)n);
+    got += (size_t)n;
   }
   http.end();
-  if (written <= 0) {
-    SD_MMC.remove("/model.tflite.tmp");
-    SD_MMC.end();
-    Serial.println("Modelo: download falhou");
+  if (got != (size_t)total) {
+    free(buf);
+    Serial.printf("Modelo: HTTP incompleto (%u/%d)\n", (unsigned)got, total);
     return false;
   }
-  SD_MMC.remove("/model.tflite");
-  if (!SD_MMC.rename("/model.tflite.tmp", "/model.tflite")) {
-    SD_MMC.end();
-    Serial.println("Modelo: não renomeou o arquivo");
+  if (!holdModel(buf, got, body.c_str())) {
+    Serial.println("Modelo: não ficou em memória");
     return false;
   }
-  File meta = SD_MMC.open("/model.json", FILE_WRITE);
-  bool metaOk = meta && meta.print(body) == body.length();
-  if (meta) {
-    meta.close();
-  }
-  SD_MMC.end();
-  if (!metaOk) {
-    Serial.println("Modelo: metadados não gravados");
-    return false;
-  }
-  prefs.begin("smarttrap", false);
-  prefs.putString("sha", sha);
-  prefs.end();
-  Serial.printf("Modelo gravado (%d bytes)\n", written);
+  pendingModelBytes = buf;
+  pendingModelLength = got;
+  pendingModelMeta = body;
+  strncpy(pendingModelSha, sha, sizeof(pendingModelSha) - 1);
+  pendingModelSha[sizeof(pendingModelSha) - 1] = '\0';
+  pendingModelCard = true;
+  Serial.printf("Modelo em memória (%u bytes)\n", (unsigned)got);
   return true;
 }
 
@@ -1056,8 +1400,18 @@ static void inferAndMaybeUpdate() {
   if (connectWifi()) {
     syncModel();
     syncCameraConfig(false);
+    if (calibrationRequested) {
+      runCalibration();
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      delay(150);
+      flushPendingModel();
+      return;
+    }
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
+    delay(150);
+    flushPendingModel();
   }
 
   camera_fb_t *frame = esp_camera_fb_get();
@@ -1117,7 +1471,9 @@ static void inferAndMaybeUpdate() {
       markUploaded(savedPath);
     }
     uploadPending(3);
-    if (heardOta) {
+    if (calibrationHeard) {
+      runCalibration();
+    } else if (heardOta) {
       Serial.println("Comando OTA recebido");
       applyOta();
     }
@@ -1145,6 +1501,7 @@ void setup() {
 
   loadStoredFrameSize();
   loadStoredSleep();
+  loadStoredNight();
   pauseForNight(maintenance);
   if (!initCamera()) {
     Serial.printf("Câmera recusou %s, volta para svga\n", activeToken);
@@ -1159,13 +1516,17 @@ void setup() {
 
   if (maintenance || mode == MODE_COLLECT) {
     bool online = connectWifi();
+    bool calibrating = false;
     if (online) {
       syncCameraConfig(mode == MODE_COLLECT);
+      calibrating = calibrationRequested;
     }
-    if (mode == MODE_COLLECT) {
+    if (calibrating) {
+      runCalibration();
+    } else if (mode == MODE_COLLECT) {
       captureAndUpload(online);
     }
-    if (online) {
+    if (online && !calibrating) {
       applyOta();
     }
   }

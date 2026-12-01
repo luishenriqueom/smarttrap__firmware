@@ -4,7 +4,7 @@
 #define FW_VERSION 1
 #endif
 #ifndef FW_MODE_INFER
-#define FW_MODE_INFER 0
+#define FW_MODE_INFER 1
 #endif
 
 #define WIFI_SSID "Network - 2.4G"
@@ -19,8 +19,8 @@
 #define SLEEP_FALLBACK_SECONDS 300
 #define WIFI_TIMEOUT_MS 15000
 
-// Teresina fica em UTC−3 o ano inteiro. A noite útil é 18:00–06:00,
-// com meia hora a mais em cada ponta para o desvio do oscilador interno.
+// Teresina fica em UTC−3 o ano inteiro. Estes são o padrão até a plataforma
+// gravar outro período: 17:30–06:30, meia hora além de 18:00–06:00.
 #define LOCAL_UTC_OFFSET_SECONDS (-3 * 3600)
 #define NIGHT_START_MINUTE (17 * 60 + 30)
 #define NIGHT_END_MINUTE (6 * 60 + 30)

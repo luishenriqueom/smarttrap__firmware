@@ -1,11 +1,18 @@
 #include "inference.h"
 
+#include "grid.h"
+
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD_MMC.h>
 #include <esp_heap_caps.h>
 #include <img_converters.h>
 
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "config.h"
 
@@ -15,9 +22,9 @@
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
-static const int kWindow = 96;
+static const int kWindow = 160;
 static const int kMaxClasses = 8;
-static const int kArenaBytes = 300 * 1024;
+static const int kArenaBytes = 1024 * 1024;
 
 static uint8_t *modelBytes = nullptr;
 static uint8_t *arena = nullptr;
@@ -26,7 +33,7 @@ static tflite::MicroMutableOpResolver<32> resolver;
 static bool resolverReady = false;
 static int classCount = 0;
 static char classNames[kMaxClasses][24];
-static int scanWindow = 96;
+static int scanWindow = 160;
 static int scanStride = 64;
 static float scoreThreshold = 0.6f;
 
@@ -34,6 +41,81 @@ static bool mountCard() {
   pinMode(LORA_NSS, OUTPUT);
   digitalWrite(LORA_NSS, HIGH);
   return SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0) && SD_MMC.begin("/sdcard", true, false, SD_FREQ_KHZ);
+}
+
+static void discardModelFiles() {
+  SD_MMC.remove("/model.tflite");
+  SD_MMC.remove("/model.json");
+  Preferences prefs;
+  prefs.begin("smarttrap", false);
+  prefs.remove("sha");
+  prefs.end();
+  Serial.println("Modelo: arquivo do cartão descartado");
+}
+
+// O buffer do fread pode cair na PSRAM, e o DMA do SD para depois de 48 KB.
+// Um bloco de 512 na RAM interna, via read(), evita esse caminho.
+static bool readFully(const char *path, uint8_t *dest, size_t length) {
+  int fd = ::open(path, O_RDONLY);
+  if (fd < 0) {
+    Serial.printf("Modelo: não abriu %s (%d)\n", path, errno);
+    return false;
+  }
+  alignas(16) static uint8_t block[512];
+  size_t got = 0;
+  int stalls = 0;
+  while (got < length) {
+    size_t ask = length - got;
+    if (ask > sizeof(block)) {
+      ask = sizeof(block);
+    }
+    int n = ::read(fd, block, ask);
+    if (n <= 0) {
+      if (stalls < 4 && ::lseek(fd, (off_t)got, SEEK_SET) >= 0) {
+        stalls += 1;
+        delay(10);
+        continue;
+      }
+      Serial.printf("Modelo: leitura incompleta (%u/%u, errno %d)\n", (unsigned)got, (unsigned)length, errno);
+      break;
+    }
+    memcpy(dest + got, block, (size_t)n);
+    got += (size_t)n;
+    stalls = 0;
+  }
+  ::close(fd);
+  return got == length;
+}
+
+enum ModelRead { kModelReadOk, kModelReadNoMem, kModelReadShort };
+
+static ModelRead tryReadTflite() {
+  struct stat st;
+  if (stat("/sdcard/model.tflite", &st) != 0) {
+    return kModelReadShort;
+  }
+  size_t length = (size_t)st.st_size;
+  if (length < 32 || length > 1500 * 1024) {
+    Serial.printf("Modelo: tamanho inesperado (%u)\n", (unsigned)length);
+    return kModelReadShort;
+  }
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (buf == nullptr) {
+    buf = (uint8_t *)malloc(length);
+  }
+  if (buf == nullptr) {
+    Serial.println("Modelo: sem memória");
+    return kModelReadNoMem;
+  }
+  if (!readFully("/sdcard/model.tflite", buf, length)) {
+    free(buf);
+    return kModelReadShort;
+  }
+  if (modelBytes != nullptr && modelBytes != buf) {
+    free(modelBytes);
+  }
+  modelBytes = buf;
+  return kModelReadOk;
 }
 
 static int jsonIntField(const String &body, const char *key, int fallback) {
@@ -97,8 +179,15 @@ static void readClasses(const String &body) {
   }
 }
 
-static bool loadModel() {
-  if (interpreter != nullptr) {
+static void parseMetaString(const String &json) {
+  scanWindow = jsonIntField(json, "window", 160);
+  scanStride = jsonIntField(json, "stride", 64);
+  scoreThreshold = jsonFloatField(json, "threshold", 0.6f);
+  readClasses(json);
+}
+
+bool preloadModelFromCard() {
+  if (modelBytes != nullptr) {
     return true;
   }
   if (!mountCard()) {
@@ -111,35 +200,57 @@ static bool loadModel() {
     return false;
   }
   File meta = SD_MMC.open("/model.json", FILE_READ);
-  String json = meta.readString();
-  meta.close();
-  scanWindow = jsonIntField(json, "window", 96);
-  scanStride = jsonIntField(json, "stride", 64);
-  scoreThreshold = jsonFloatField(json, "threshold", 0.6f);
-  if (scanWindow != kWindow || scanStride < 1) {
-    SD_MMC.end();
-    Serial.println("Modelo: janela diferente de 96");
-    return false;
+  String json = meta ? meta.readString() : String();
+  if (meta) {
+    meta.close();
   }
-  readClasses(json);
+  parseMetaString(json);
 
-  File file = SD_MMC.open("/model.tflite", FILE_READ);
-  size_t length = file.size();
-  if (length < 32 || length > 1500 * 1024) {
-    file.close();
+  ModelRead result = kModelReadShort;
+  for (int attempt = 0; attempt < 2 && result != kModelReadOk; attempt++) {
+    if (attempt > 0) {
+      SD_MMC.end();
+      delay(50);
+      if (!mountCard()) {
+        result = kModelReadShort;
+        break;
+      }
+    }
+    result = tryReadTflite();
+  }
+  if (result == kModelReadShort && SD_MMC.cardType() != CARD_NONE) {
+    discardModelFiles();
+  }
+  if (SD_MMC.cardType() != CARD_NONE) {
     SD_MMC.end();
-    Serial.println("Modelo: tamanho inesperado");
+  }
+  return result == kModelReadOk;
+}
+
+bool holdModel(uint8_t *bytes, size_t length, const char *metaJson) {
+  if (bytes == nullptr || length < 32) {
+    free(bytes);
     return false;
   }
-  modelBytes = (uint8_t *)heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (modelBytes == nullptr) {
-    modelBytes = (uint8_t *)malloc(length);
+  if (modelBytes != nullptr && modelBytes != bytes) {
+    free(modelBytes);
   }
-  size_t got = file.read(modelBytes, length);
-  file.close();
-  SD_MMC.end();
-  if (modelBytes == nullptr || got != length) {
-    Serial.println("Modelo: leitura incompleta");
+  modelBytes = bytes;
+  if (metaJson != nullptr) {
+    parseMetaString(String(metaJson));
+  }
+  return true;
+}
+
+static bool loadModel() {
+  if (interpreter != nullptr) {
+    return true;
+  }
+  if (modelBytes == nullptr && !preloadModelFromCard()) {
+    return false;
+  }
+  if (scanWindow != kWindow || scanStride < 1) {
+    Serial.println("Modelo: janela diferente de 160");
     return false;
   }
 
@@ -197,7 +308,7 @@ static bool loadModel() {
   }
   TfLiteTensor *input = interpreter->input(0);
   if (input->dims->size != 4 || input->dims->data[1] != kWindow || input->dims->data[2] != kWindow) {
-    Serial.println("Modelo: entrada diferente de 96x96");
+    Serial.println("Modelo: entrada diferente de 160x160");
     interpreter = nullptr;
     return false;
   }
@@ -411,12 +522,22 @@ static size_t readJpeg(void *arg, size_t index, uint8_t *buf, size_t len) {
   if (index + len > job->length) {
     len = job->length - index;
   }
-  memcpy(buf, job->jpeg + index, len);
+  // O decodificador passa buf nulo para apenas avançar no arquivo.
+  if (buf != nullptr) {
+    memcpy(buf, job->jpeg + index, len);
+  }
   return len;
 }
 
 static bool writeJpeg(void *arg, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t *data) {
+  // A primeira chamada só informa a largura e a altura, com data nulo.
+  if (data == nullptr) {
+    return true;
+  }
   JpegJob *job = (JpegJob *)arg;
+  if (job->rgb == nullptr || w == 0 || h == 0) {
+    return true;
+  }
   for (uint16_t row = 0; row < h; row++) {
     int yy = y + row;
     if (yy < job->row0 || yy >= job->row1 || x >= job->width) {
@@ -475,23 +596,36 @@ static void scanPhoto(Inference *result, const uint8_t *jpeg, size_t length, int
     if (decodeInto(&job)) {
       const int rows = originCount(height);
       const int cols = originCount(width);
-      static uint8_t window[kWindow * kWindow * 3];
-      for (int yIndex = 0; yIndex < rows; yIndex++) {
-        int oy = originAt(height, yIndex);
-        for (int xIndex = 0; xIndex < cols; xIndex++) {
-          int ox = originAt(width, xIndex);
-          copyWindow(full, width, ox, oy, window);
-          considerWindow(result, window, ox, oy);
-          delay(1);
-        }
+      uint8_t *window = (uint8_t *)heap_caps_malloc(kWindow * kWindow * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (window == nullptr) {
+        window = (uint8_t *)malloc(kWindow * kWindow * 3);
       }
-      heap_caps_free(full);
-      return;
+      if (window != nullptr) {
+        for (int yIndex = 0; yIndex < rows; yIndex++) {
+          int oy = originAt(height, yIndex);
+          for (int xIndex = 0; xIndex < cols; xIndex++) {
+            int ox = originAt(width, xIndex);
+            copyWindow(full, width, ox, oy, window);
+            considerWindow(result, window, ox, oy);
+            delay(1);
+          }
+        }
+        free(window);
+        heap_caps_free(full);
+        return;
+      }
     }
     heap_caps_free(full);
   }
 
-  static uint8_t bandWindow[kWindow * kWindow * 3];
+  uint8_t *bandWindow = (uint8_t *)heap_caps_malloc(kWindow * kWindow * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (bandWindow == nullptr) {
+    bandWindow = (uint8_t *)malloc(kWindow * kWindow * 3);
+  }
+  if (bandWindow == nullptr) {
+    Serial.println("Inferência: sem memória para a janela");
+    return;
+  }
   const int rows = originCount(height);
   const int cols = originCount(width);
   size_t bandBytes = (size_t)width * kWindow * 3;
@@ -500,6 +634,7 @@ static void scanPhoto(Inference *result, const uint8_t *jpeg, size_t length, int
     band = (uint8_t *)malloc(bandBytes);
   }
   if (band == nullptr) {
+    free(bandWindow);
     Serial.println("Inferência: sem faixa RGB");
     return;
   }
@@ -518,11 +653,63 @@ static void scanPhoto(Inference *result, const uint8_t *jpeg, size_t length, int
     }
   }
   free(band);
+  free(bandWindow);
+}
+
+static void classifyCells(Inference *result, const uint8_t *jpeg, size_t length, const GridCell *cells, int count) {
+  uint8_t *window = (uint8_t *)heap_caps_malloc(kWindow * kWindow * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (window == nullptr) {
+    window = (uint8_t *)malloc(kWindow * kWindow * 3);
+  }
+  if (window == nullptr) {
+    Serial.println("Inferência: sem memória para o quadrado");
+    return;
+  }
+  for (int index = 0; index < count; index++) {
+    if (!renderCell(jpeg, length, &cells[index], kWindow, window)) {
+      Serial.printf("Quadrado %d,%d não coube na memória\n", cells[index].row, cells[index].col);
+      continue;
+    }
+    float minX = cells[index].x[0];
+    float maxX = cells[index].x[0];
+    float minY = cells[index].y[0];
+    float maxY = cells[index].y[0];
+    for (int corner = 1; corner < 4; corner++) {
+      if (cells[index].x[corner] < minX) {
+        minX = cells[index].x[corner];
+      }
+      if (cells[index].x[corner] > maxX) {
+        maxX = cells[index].x[corner];
+      }
+      if (cells[index].y[corner] < minY) {
+        minY = cells[index].y[corner];
+      }
+      if (cells[index].y[corner] > maxY) {
+        maxY = cells[index].y[corner];
+      }
+    }
+    int before = result->boxCount;
+    considerWindow(result, window, 0, 0);
+    float scaleX = (maxX - minX) / (float)kWindow;
+    float scaleY = (maxY - minY) / (float)kWindow;
+    for (int box = before; box < result->boxCount; box++) {
+      result->boxes[box].x = (int)(minX + result->boxes[box].x * scaleX);
+      result->boxes[box].y = (int)(minY + result->boxes[box].y * scaleY);
+      int boxWidth = (int)(result->boxes[box].width * scaleX);
+      int boxHeight = (int)(result->boxes[box].height * scaleY);
+      result->boxes[box].width = boxWidth > 1 ? boxWidth : 1;
+      result->boxes[box].height = boxHeight > 1 ? boxHeight : 1;
+    }
+    delay(1);
+  }
+  free(window);
 }
 
 Inference classifyFrame(const uint8_t *jpeg, size_t length) {
   Inference result = {};
   result.confidence = -1.0f;
+  GridCell cells[kMaxGridCells];
+  int found = findTrapCells(jpeg, length, cells, kMaxGridCells);
   if (!loadModel()) {
     return result;
   }
@@ -532,7 +719,13 @@ Inference classifyFrame(const uint8_t *jpeg, size_t length) {
     Serial.println("Inferência: JPEG sem tamanho");
     return result;
   }
-  scanPhoto(&result, jpeg, length, width, height);
+  if (found > 0) {
+    Serial.printf("Inferência: %d quadrados da grade\n", found);
+    classifyCells(&result, jpeg, length, cells, found);
+  } else {
+    Serial.println("Inferência: grade ausente, varredura da foto");
+    scanPhoto(&result, jpeg, length, width, height);
+  }
   mergeBoxes(&result);
   result.ready = true;
   Serial.printf("Inferência: %d pragas\n", result.pestCount);
@@ -547,6 +740,17 @@ Inference classifyFrame(const uint8_t *jpeg, size_t length) {
   Inference result = {};
   result.confidence = -1.0f;
   return result;
+}
+
+bool preloadModelFromCard() {
+  return false;
+}
+
+bool holdModel(uint8_t *bytes, size_t length, const char *metaJson) {
+  (void)length;
+  (void)metaJson;
+  free(bytes);
+  return false;
 }
 
 #endif
